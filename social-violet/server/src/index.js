@@ -16,8 +16,14 @@ const PORT = process.env.PORT || 5000;
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (e.g. mobile apps, curl, server-to-server) or from localhost / vercel / custom domains
-      if (!origin || origin.includes('localhost') || origin.includes('vercel.app') || (process.env.FRONTEND_URL && origin === process.env.FRONTEND_URL)) {
+      // Allow requests with no origin (e.g. mobile apps, curl, server-to-server) or from localhost / vercel / netlify / custom domains
+      if (
+        !origin ||
+        origin.includes('localhost') ||
+        origin.includes('vercel.app') ||
+        origin.includes('netlify.app') ||
+        (process.env.FRONTEND_URL && origin === process.env.FRONTEND_URL)
+      ) {
         return callback(null, true);
       }
       return callback(null, true);

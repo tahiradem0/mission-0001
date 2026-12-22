@@ -34,7 +34,7 @@ import {
 } from './data/mockData';
 
 export default function App() {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, currentUser } = useAuth();
   const [currentRoute, setCurrentRoute] = useState(() => getCurrentRoute());
   const isAdminRoute = currentRoute.page === 'admin';
 
@@ -335,19 +335,23 @@ export default function App() {
     }, 1200);
   };
 
-  // Reactions Handler (Likes increase & toggle)
-  const handleUpdateReaction = (postId, reactionType) => {
+  // Reactions Handler (Likes increase & toggle), saved to the backend
+  const handleUpdateReaction = async (postId, reactionType) => {
+    const existing = posts.find((p) => p.id === postId);
+    const previousReaction = existing?.userReaction || null;
+    // The backend toggles off when it receives the same reaction type.
+    const apiReactionType = reactionType || previousReaction;
+
     setPosts((prevPosts) =>
       prevPosts.map((p) => {
         if (p.id !== postId) return p;
 
-        const previousReaction = p.userReaction;
         const newReaction = reactionType;
         let likesDelta = 0;
 
-        if (!previousReaction && newReaction) {
+        if (!p.userReaction && newReaction) {
           likesDelta = 1;
-        } else if (previousReaction && !newReaction) {
+        } else if (p.userReaction && !newReaction) {
           likesDelta = -1;
         }
 
@@ -363,6 +367,17 @@ export default function App() {
         };
       })
     );
+
+    if (!apiReactionType) return;
+
+    const res = await api.reactToPost(postId, apiReactionType);
+    if (res && res.id) {
+      setPosts((prevPosts) =>
+        prevPosts.map((p) =>
+          p.id === postId ? { ...p, ...res, userReaction: reactionType } : p
+        )
+      );
+    }
   };
 
   // Share Handler (Increments post share count and shows Facebook toast)
@@ -388,14 +403,31 @@ export default function App() {
     }, 2500);
   };
 
-  // Comments Handler
-  const handleAddComment = (postId, comment) => {
+  // Comments Handler, saved to the backend
+  const handleAddComment = async (postId, comment) => {
+    const text = (typeof comment === 'string' ? comment : comment?.text || '').trim();
+    if (!text) return;
+
+    const optimistic = {
+      id: 'comment-' + Date.now(),
+      author: {
+        id: currentUser?.id,
+        name: currentUser?.name || 'You',
+        avatar: currentUser?.avatar || '',
+      },
+      text,
+      timestamp: 'Just now',
+      likes: 0,
+      ...(typeof comment === 'object' ? comment : {}),
+      text,
+    };
+
     setPosts((prevPosts) =>
       prevPosts.map((p) => {
         if (p.id !== postId) return p;
         return {
           ...p,
-          comments: [comment, ...(p.comments || [])],
+          comments: [optimistic, ...(p.comments || [])],
           stats: {
             ...p.stats,
             comments: (p.comments ? p.comments.length : p.stats.comments) + 1,
@@ -403,11 +435,44 @@ export default function App() {
         };
       })
     );
+
+    const res = await api.addComment(
+      postId,
+      text,
+      currentUser ? { id: currentUser.id } : undefined
+    );
+    if (res && res.id) {
+      setPosts((prevPosts) =>
+        prevPosts.map((p) => {
+          if (p.id !== postId) return p;
+          return {
+            ...p,
+            comments: (p.comments || []).map((c) => (c.id === optimistic.id ? res : c)),
+          };
+        })
+      );
+    }
   };
 
-  // Submit New Post
-  const handleAddPost = (newPost) => {
+  // Submit New Post, saved to the backend
+  const handleAddPost = async (newPost) => {
+    const tempId = newPost.id;
     setPosts((prev) => [newPost, ...prev]);
+
+    const res = await api.createPost({
+      content: newPost.content,
+      caption: newPost.caption,
+      privacy: newPost.privacy,
+      backgroundCard: newPost.backgroundCard,
+      media: newPost.media,
+      author: currentUser ? { id: currentUser.id } : undefined,
+    });
+
+    if (res && res.id) {
+      setPosts((prev) =>
+        prev.map((p) => (p.id === tempId ? { ...newPost, ...res } : p))
+      );
+    }
   };
 
   // Mark all notifications read
@@ -598,6 +663,7 @@ export default function App() {
                   key={post.id}
                   post={post}
                   onUpdateReaction={handleUpdateReaction}
+                  onAddComment={handleAddComment}
                   onSharePost={handleSharePost}
                 />
               ))

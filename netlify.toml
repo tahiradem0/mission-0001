@@ -1,0 +1,14 @@
+[build]
+  base = "social-violet"
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+  # Replace this with your Render backend URL after Render gives you one.
+  VITE_API_URL = "https://sphere-api.onrender.com/api"
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

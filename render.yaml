@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: sphere-api
+    runtime: node
+    rootDir: social-violet/server
+    plan: free
+    buildCommand: npm install --include=dev && npx prisma generate
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: FRONTEND_URL
+        sync: false

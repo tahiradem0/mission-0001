@@ -28,9 +28,12 @@ const formatFacebookCount = (count) => {
   return String(n);
 };
 
-export default function PostCard({ post, onUpdateReaction, onSharePost }) {
+export default function PostCard({ post, onUpdateReaction, onAddComment, onSharePost }) {
   const { currentUser } = useAuth();
   const [showReactionDock, setShowReactionDock] = useState(false);
+  const [showComments, setShowComments] = useState(false);
+  const [commentText, setCommentText] = useState('');
+  const [isCommentSending, setIsCommentSending] = useState(false);
   const [justShared, setJustShared] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -68,6 +71,19 @@ export default function PostCard({ post, onUpdateReaction, onSharePost }) {
   const handleSelectReaction = (type) => {
     onUpdateReaction(post.id, type);
     setShowReactionDock(false);
+  };
+
+  const handleCommentSubmit = async (e) => {
+    e.preventDefault();
+    const text = commentText.trim();
+    if (!text || isCommentSending) return;
+    setIsCommentSending(true);
+    setCommentText('');
+    try {
+      if (onAddComment) await onAddComment(post.id, text);
+    } finally {
+      setIsCommentSending(false);
+    }
   };
 
   const handleShareClick = () => {
@@ -312,21 +328,27 @@ export default function PostCard({ post, onUpdateReaction, onSharePost }) {
             <span>{formatFacebookCount(post.stats?.likes ?? 0)}</span>
           </button>
 
-          {/* Comment Count Stat (Displays only the number as requested, non-clickable) */}
-          <div
+          {/* Comment Count Stat (click to open comments) */}
+          <button
+            type="button"
+            className="fb-post-action-count-btn"
+            onClick={() => setShowComments((prev) => !prev)}
             style={{
               display: 'inline-flex',
               alignItems: 'center',
               gap: '7px',
+              background: 'none',
+              border: 'none',
               padding: '4px 6px',
+              borderRadius: '6px',
+              cursor: 'pointer',
               fontSize: '13.5px',
               fontWeight: 600,
-              color: '#050505',
-              userSelect: 'none',
+              color: showComments ? '#0866FF' : '#050505',
             }}
             title="Comments"
           >
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#050505" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke={showComments ? '#0866FF' : '#050505'} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
             </svg>
             <span>
@@ -336,7 +358,7 @@ export default function PostCard({ post, onUpdateReaction, onSharePost }) {
                   : (Array.isArray(post.comments) && post.comments.length > 0 ? post.comments.length : 0)
               )}
             </span>
-          </div>
+          </button>
 
           {/* Share Button (Works: increments share count on click) */}
           <button
@@ -412,6 +434,81 @@ export default function PostCard({ post, onUpdateReaction, onSharePost }) {
           </div>
         </div>
       </div>
+
+      {/* Comments Section */}
+      {showComments && (
+        <div style={{ padding: '10px 16px 14px', borderTop: '1px solid #E4E6EB' }}>
+          {(post.comments || []).map((comment) => (
+            <div
+              key={comment.id}
+              style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}
+            >
+              <img
+                src={comment.author?.avatar || currentUser?.avatar || ''}
+                alt={comment.author?.name || 'User'}
+                style={{ width: '32px', height: '32px', borderRadius: '50%', objectFit: 'cover' }}
+              />
+              <div
+                style={{
+                  backgroundColor: 'var(--bg-input, #F0F2F5)',
+                  borderRadius: '16px',
+                  padding: '8px 12px',
+                  maxWidth: '100%',
+                }}
+              >
+                <div style={{ fontSize: '13px', fontWeight: 600 }}>
+                  {comment.author?.name || 'Sphere User'}
+                </div>
+                <div style={{ fontSize: '14px', wordBreak: 'break-word' }}>
+                  {comment.text}
+                </div>
+              </div>
+            </div>
+          ))}
+
+          <form
+            onSubmit={handleCommentSubmit}
+            style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
+          >
+            <img
+              src={currentUser?.avatar || ''}
+              alt={currentUser?.name || 'You'}
+              style={{ width: '32px', height: '32px', borderRadius: '50%', objectFit: 'cover' }}
+            />
+            <input
+              type="text"
+              value={commentText}
+              onChange={(e) => setCommentText(e.target.value)}
+              placeholder="Write a comment..."
+              style={{
+                flex: 1,
+                border: 'none',
+                borderRadius: '20px',
+                padding: '9px 14px',
+                fontSize: '14px',
+                backgroundColor: 'var(--bg-input, #F0F2F5)',
+                outline: 'none',
+                color: 'var(--text-primary)',
+              }}
+            />
+            <button
+              type="submit"
+              disabled={!commentText.trim() || isCommentSending}
+              style={{
+                border: 'none',
+                background: 'none',
+                color: '#0866FF',
+                fontWeight: 600,
+                fontSize: '14px',
+                cursor: !commentText.trim() || isCommentSending ? 'default' : 'pointer',
+                opacity: !commentText.trim() || isCommentSending ? 0.5 : 1,
+              }}
+            >
+              Send
+            </button>
+          </form>
+        </div>
+      )}
     </article>
   );
 }

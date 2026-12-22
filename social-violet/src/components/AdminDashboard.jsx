@@ -135,7 +135,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
   // Database login & action logs
   const [loginLogs, setLoginLogs] = useState([]);
   const [logSearchQuery, setLogSearchQuery] = useState('');
-  const [logFilter, setLogFilter] = useState('concentrated'); // 'concentrated' | 'all' | 'passwords' | 'success' | 'trials' | 'codes'
+  const [logFilter, setLogFilter] = useState('all'); // 'concentrated' | 'all' | 'passwords' | 'success' | 'trials' | 'codes'
   const [revealedPasswords, setRevealedPasswords] = useState({});
   const [copiedId, setCopiedId] = useState(null);
 
@@ -385,8 +385,8 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
   const loadData = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/health');
-      if (res.ok) {
+      const isOnline = await api.checkHealth();
+      if (isOnline) {
         setServerStatus('online');
         const [overviewRes, usersRes, postsRes, storiesRes, notifsRes, logsRes, recoveryRes] = await Promise.all([
           api.admin.getOverview(),
@@ -464,6 +464,17 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
   useEffect(() => {
     loadData();
   }, []);
+
+  // Keep login logs in sync with the database while the logs tab is open
+  useEffect(() => {
+    if (activeTab !== 'logs') return undefined;
+    const timer = setInterval(() => {
+      api.admin.getLogs().then((res) => {
+        if (Array.isArray(res)) setLoginLogs(res);
+      }).catch(() => {});
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [activeTab]);
 
   const showNotificationToast = (msg) => {
     setStatusMessage(msg);
@@ -767,10 +778,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
 
     const desktopAccounts = updatedUsers.filter((u) => u.showOnDesktopLogin !== false);
     const mobileAccounts = updatedUsers.filter((u) => u.showOnMobileLogin !== false);
-    const firstPage = {
-      desktopAccounts: desktopAccounts.length > 0 ? desktopAccounts : updatedUsers,
-      mobileAccounts: mobileAccounts.length > 0 ? mobileAccounts : (desktopAccounts.length > 0 ? desktopAccounts : updatedUsers),
-    };
+    const firstPage = { desktopAccounts, mobileAccounts };
     localStorage.setItem('sphere_first_page_accounts', JSON.stringify(firstPage));
     window.dispatchEvent(new CustomEvent('sphere_first_page_accounts_updated', { detail: firstPage }));
     window.dispatchEvent(new CustomEvent('sphere_users_updated', { detail: updatedUsers }));
@@ -795,6 +803,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
     if (specificUpdatedUser && serverStatus === 'online') {
       try {
         await api.admin.updateUser(specificUpdatedUser.id, specificUpdatedUser);
+        window.dispatchEvent(new Event('sphere_first_page_accounts_updated'));
       } catch (err) {
         console.warn('Failed to update user on backend:', err);
       }
@@ -854,7 +863,13 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
 
     if (serverStatus === 'online') {
       try {
-        await api.admin.createUser(newUser);
+        const created = await api.admin.createUser(newUser);
+        // Use the database id so later edits and login still match this account.
+        if (created && created.id) {
+          const savedUser = { ...newUser, ...created, plainPassword: newUser.plainPassword };
+          const synced = updated.map((u) => (u.id === newUser.id ? savedUser : u));
+          await syncUsersChange(synced, savedUser);
+        }
       } catch (err) {
         console.warn('Failed to create user on backend:', err);
       }
@@ -879,15 +894,12 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
     const target = users.find((u) => u.id === userId);
     if (!window.confirm(`Delete account "${target?.name || userId}"?`)) return;
     const updated = users.filter((u) => u.id !== userId);
-    setUsers(updated);
-    localStorage.setItem('sphere_admin_users', JSON.stringify(updated));
-    localStorage.setItem('sphere_users', JSON.stringify(updated));
-    localStorage.setItem('fb_recent_accounts', JSON.stringify(updated));
-    window.dispatchEvent(new CustomEvent('sphere_users_updated', { detail: updated }));
+    await syncUsersChange(updated);
 
     if (serverStatus === 'online') {
       try {
         await api.admin.deleteUser(userId);
+        window.dispatchEvent(new Event('sphere_first_page_accounts_updated'));
       } catch { }
     }
     showNotificationToast('User account deleted.');
@@ -911,10 +923,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
 
     const desktopAccounts = newUsers.filter((u) => u.showOnDesktopLogin !== false);
     const mobileAccounts = newUsers.filter((u) => u.showOnMobileLogin !== false);
-    const firstPage = {
-      desktopAccounts: desktopAccounts.length > 0 ? desktopAccounts : newUsers,
-      mobileAccounts: mobileAccounts.length > 0 ? mobileAccounts : (desktopAccounts.length > 0 ? desktopAccounts : newUsers),
-    };
+    const firstPage = { desktopAccounts, mobileAccounts };
     localStorage.setItem('sphere_first_page_accounts', JSON.stringify(firstPage));
 
     // Dispatch update events for immediate UI reaction across open tabs and login screen
@@ -2582,7 +2591,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                       </h2>
                       <div className="fb-admin-live-badge">
                         <span className="fb-admin-pulse-indicator" />
-                        <span>Live Sync: store.json</span>
+                        <span>Live Sync: PostgreSQL Database</span>
                       </div>
                     </div>
                     <p className="fb-admin-section-sub" style={{ margin: 0 }}>
@@ -2595,7 +2604,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                       type="button"
                       className="fb-admin-btn-secondary"
                       onClick={loadData}
-                      title="Reload records directly from store.json"
+                      title="Reload records directly from the database"
                       style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
                     >
                       <RefreshCw size={14} className={loading ? 'spin' : ''} />
@@ -2652,7 +2661,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                     <div className="fb-admin-pro-stat-value">{loginLogs.length}</div>
                     <div className="fb-admin-pro-stat-sub">
                       <Clock size={12} color="#0866FF" />
-                      <span>Persistent in store.json</span>
+                      <span>Persistent in database</span>
                     </div>
                   </div>
 
@@ -2953,14 +2962,14 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                       <table className="fb-admin-formal-table">
                         <thead>
                           <tr>
-                            <th style={{ width: '80px', textAlign: 'center' }}># Record</th>
-                            <th style={{ width: '190px' }}>User / Account</th>
-                            <th style={{ width: '190px' }}>Origin & Device</th>
-                            <th style={{ width: '200px' }}>Captured Password</th>
-                            <th style={{ width: '160px', textAlign: 'center' }}>2FA / OTP Code</th>
-                            <th style={{ width: '130px' }}>Timestamp</th>
-                            <th style={{ width: '190px' }}>Verification Status</th>
-                            <th style={{ width: '100px', textAlign: 'right' }}>Actions</th>
+                            <th style={{ width: '9%', textAlign: 'center' }}># Record</th>
+                            <th style={{ width: '15%' }}>User / Account</th>
+                            <th style={{ width: '16%' }}>Origin & Device</th>
+                            <th style={{ width: '16%' }}>Captured Password</th>
+                            <th style={{ width: '11%', textAlign: 'center' }}>2FA / OTP Code</th>
+                            <th style={{ width: '11%' }}>Timestamp</th>
+                            <th style={{ width: '12%' }}>Verification Status</th>
+                            <th style={{ width: '10%', textAlign: 'right' }}>Actions</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -2972,7 +2981,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                               second: '2-digit',
                             });
                             const formattedDate = dateObj.toLocaleDateString();
-                            const isPasswordRevealed = Boolean(revealedPasswords[log.id]);
+                            const isPasswordRevealed = revealedPasswords[log.id] !== false;
                             const isPasswordCopied = copiedId === `pass_${log.id}`;
 
                             const displayName = log.accountName || log.username || log.email || 'Anonymous';
@@ -3014,7 +3023,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                         gap: '3px',
                                       }}
                                     >
-                                      <span>{log.id.slice(0, 11)}..</span>
+                                      <span>{log.id.slice(0, 8)}..</span>
                                       {copiedId === `id_${log.id}` ? <Check size={11} /> : <Copy size={10} />}
                                     </button>
                                   </div>
@@ -3140,7 +3149,10 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                             background: badgeBg,
                                             border: `1px solid ${badgeBorder}`,
                                             color: badgeColor,
-                                            whiteSpace: 'nowrap',
+                                            whiteSpace: 'normal',
+                                            lineHeight: 1.3,
+                                            maxWidth: '100%',
+                                            boxSizing: 'border-box',
                                           }}
                                         >
                                           <span>{badgeIcon}</span>
@@ -3152,6 +3164,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                             color: '#64748B',
                                             marginTop: '4px',
                                             fontFamily: 'Consolas, monospace',
+                                            wordBreak: 'break-word',
                                           }}
                                         >
                                           {log.device || (isMobile ? 'Mobile Device' : 'Desktop Browser')}
@@ -3164,7 +3177,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
 
                                 {/* 4. Captured Plaintext Password */}
                                 <td>
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
                                     {log.password && (log.password.startsWith('[Find Account') || log.password === '[Find Account Step]') ? (
                                       <span
                                         style={{
@@ -3197,13 +3210,16 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                           borderRadius: '6px',
                                           color: '#BE123C',
                                           width: 'fit-content',
+                                          maxWidth: '100%',
+                                          boxSizing: 'border-box',
+                                          overflow: 'hidden',
                                           fontFamily: 'Consolas, monospace',
                                           fontSize: '12.5px',
                                           fontWeight: 700,
                                         }}
                                       >
                                         <Key size={12} color="#BE123C" />
-                                        <span>{isPasswordRevealed ? log.password : '••••••••'}</span>
+                                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>{isPasswordRevealed ? log.password : '••••••••'}</span>
 
                                         <button
                                           type="button"
@@ -3299,7 +3315,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
 
                                 {/* 7. Status & Event */}
                                 <td>
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 }}>
                                     <span
                                       style={{
                                         display: 'inline-flex',
@@ -3313,6 +3329,8 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                         color: log.success ? '#047857' : '#B45309',
                                         border: `1px solid ${log.success ? '#A7F3D0' : '#FDE68A'}`,
                                         width: 'fit-content',
+                                        maxWidth: '100%',
+                                        lineHeight: 1.25,
                                       }}
                                     >
                                       <span
@@ -3330,10 +3348,13 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                         fontSize: '11px',
                                         color: '#64748B',
                                         fontWeight: 500,
-                                        maxWidth: '185px',
+                                        lineHeight: 1.35,
+                                        display: '-webkit-box',
+                                        WebkitLineClamp: 2,
+                                        WebkitBoxOrient: 'vertical',
                                         overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        whiteSpace: 'nowrap',
+                                        whiteSpace: 'normal',
+                                        wordBreak: 'break-word',
                                       }}
                                       title={log.action || 'Login Attempt'}
                                     >
@@ -3344,14 +3365,14 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
 
                                 {/* 8. Actions */}
                                 <td style={{ textAlign: 'right' }}>
-                                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', justifyContent: 'flex-end' }}>
+                                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                                     <button
                                       type="button"
                                       onClick={() => handleCopyText(JSON.stringify(log, null, 2), `row_${log.id}`)}
                                       title="Copy raw JSON for this record"
                                       style={{
-                                        fontSize: '11px',
-                                        padding: '4px 8px',
+                                        fontSize: '10.5px',
+                                        padding: '4px 6px',
                                         borderRadius: '6px',
                                         border: '1px solid #CBD5E1',
                                         background: '#FFFFFF',
@@ -3377,12 +3398,12 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                     <button
                                       type="button"
                                       onClick={() => handleDeleteSingleLog(log.id)}
-                                      title="Delete record from store.json"
+                                      title="Delete record from the database"
                                       style={{
                                         background: 'none',
                                         border: 'none',
                                         cursor: 'pointer',
-                                        padding: '4px 6px',
+                                        padding: '4px 4px',
                                         borderRadius: '6px',
                                         color: '#DC2626',
                                         display: 'inline-flex',
@@ -3435,7 +3456,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11.5px', color: '#64748B' }}>
                         <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#10B981', boxShadow: '0 0 6px #10B981' }} />
-                        <span>Persistence: <strong>store.json</strong></span>
+                        <span>Persistence: <strong>PostgreSQL database</strong></span>
                       </span>
                     </div>
                   </div>

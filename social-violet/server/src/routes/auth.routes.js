@@ -19,15 +19,7 @@ router.get('/first-page-accounts', async (req, res, next) => {
     const desktopAccounts = users.filter((u) => u.showOnDesktopLogin !== false);
     const mobileAccounts = users.filter((u) => u.showOnMobileLogin !== false);
 
-    return res.json({
-      desktopAccounts: desktopAccounts.length > 0 ? desktopAccounts : users,
-      mobileAccounts:
-        mobileAccounts.length > 0
-          ? mobileAccounts
-          : desktopAccounts.length > 0
-          ? desktopAccounts
-          : users,
-    });
+    return res.json({ desktopAccounts, mobileAccounts });
   } catch (err) {
     next(err);
   }

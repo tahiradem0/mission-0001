@@ -32,6 +32,16 @@ async function safeFetch(url, options = {}) {
 }
 
 export const api = {
+  // Backend health check
+  async checkHealth() {
+    try {
+      const res = await fetch(`${API_BASE}/health`);
+      return res.ok;
+    } catch {
+      return false;
+    }
+  },
+
   // Dynamic First Page Accounts
   async getFirstPageAccounts() {
     return await safeFetch(`${API_BASE}/auth/first-page-accounts`);

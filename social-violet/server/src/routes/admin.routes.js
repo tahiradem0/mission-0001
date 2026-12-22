@@ -41,15 +41,7 @@ async function getOrderedUsers() {
 function buildFirstPageAccounts(users) {
   const desktopAccounts = users.filter((u) => u.showOnDesktopLogin !== false);
   const mobileAccounts = users.filter((u) => u.showOnMobileLogin !== false);
-  return {
-    desktopAccounts: desktopAccounts.length > 0 ? desktopAccounts : users,
-    mobileAccounts:
-      mobileAccounts.length > 0
-        ? mobileAccounts
-        : desktopAccounts.length > 0
-        ? desktopAccounts
-        : users,
-  };
+  return { desktopAccounts, mobileAccounts };
 }
 
 // GET /api/admin/overview - Dashboard statistics

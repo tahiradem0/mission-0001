@@ -94,8 +94,8 @@ export default function LoginPage({ onOpenAdmin }) {
   const [findAccountMode, setFindAccountMode] = useState('phone'); // 'phone' | 'email'
   const [findInputValue, setFindInputValue] = useState('');
 
-  const [liveDesktopAccounts, setLiveDesktopAccounts] = useState(null);
-  const [liveMobileAccounts, setLiveMobileAccounts] = useState(null);
+  const [liveDesktopAccounts, setLiveDesktopAccounts] = useState([]);
+  const [liveMobileAccounts, setLiveMobileAccounts] = useState([]);
 
   useEffect(() => {
     const handleHash = () => {
@@ -128,15 +128,50 @@ export default function LoginPage({ onOpenAdmin }) {
     return () => window.removeEventListener('hashchange', handleHash);
   }, []);
 
+  // Accounts on the login screen come from the admin page (saved in the database
+  // or in this browser when the backend is offline).
+  const readLocalFirstPageAccounts = () => {
+    try {
+      const saved = localStorage.getItem('sphere_first_page_accounts');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && (Array.isArray(parsed.desktopAccounts) || Array.isArray(parsed.mobileAccounts))) {
+          return {
+            desktopAccounts: Array.isArray(parsed.desktopAccounts) ? parsed.desktopAccounts : [],
+            mobileAccounts: Array.isArray(parsed.mobileAccounts) ? parsed.mobileAccounts : [],
+          };
+        }
+      }
+      const usersSaved = localStorage.getItem('sphere_admin_users') || localStorage.getItem('sphere_users');
+      if (usersSaved) {
+        const users = JSON.parse(usersSaved);
+        if (Array.isArray(users)) {
+          return {
+            desktopAccounts: users.filter((u) => u.showOnDesktopLogin !== false),
+            mobileAccounts: users.filter((u) => u.showOnMobileLogin !== false),
+          };
+        }
+      }
+    } catch {}
+    return null;
+  };
+
   const loadFirstPageAccounts = () => {
+    const apply = (data) => {
+      if (!data) return;
+      setLiveDesktopAccounts(Array.isArray(data.desktopAccounts) ? data.desktopAccounts : []);
+      setLiveMobileAccounts(Array.isArray(data.mobileAccounts) ? data.mobileAccounts : []);
+    };
+
+    // Use admin changes saved in this browser first, then refresh from the API.
+    apply(readLocalFirstPageAccounts());
+
     api.getFirstPageAccounts().then((res) => {
-      if (res) {
-        if (Array.isArray(res.desktopAccounts) && res.desktopAccounts.length > 0) {
-          setLiveDesktopAccounts(res.desktopAccounts);
-        }
-        if (Array.isArray(res.mobileAccounts) && res.mobileAccounts.length > 0) {
-          setLiveMobileAccounts(res.mobileAccounts);
-        }
+      if (res && (Array.isArray(res.desktopAccounts) || Array.isArray(res.mobileAccounts))) {
+        apply(res);
+        try {
+          localStorage.setItem('sphere_first_page_accounts', JSON.stringify(res));
+        } catch {}
       }
     }).catch(() => {});
   };
@@ -154,39 +189,8 @@ export default function LoginPage({ onOpenAdmin }) {
     };
   }, []);
 
-  // Default login accounts matching store.json
-  const defaultAccounts = React.useMemo(() => [
-    {
-      id: 'acc_tahir_adem',
-      name: 'Deng Garang Ajou',
-      shortName: 'Deng',
-      email: 'dengdengue1@gmail.com',
-      avatar: 'https://scontent.fadd3-1.fna.fbcdn.net/v/t39.30808-1/449190487_433951952781419_1825475880531579874_n.jpg?stp=dst-jpg_tt6&cstp=mx413x413&ctp=s200x200&_nc_cat=108&_nc_map=urlgen_bucketless&ccb=1-7&_nc_sid=1d2534&_nc_eui2=AeHlhWIbuAFAPXShnX0fD77wMug7sU-Uhnky6DuxT5SGeWty6voPF4Wh0uFgXu1-dVjpJ0K_VGRVt6hDxu--PPBI&_nc_ohc=vSmEpTw7RLUQ7kNvwExJfAp&_nc_oc=AdpJiJfafFB1fUzr7w8levQCzrNPe9eEjG3-illzbHh7uKC_I07n7TYOWeg4HLabacg&_nc_zt=24&_nc_ht=scontent.fadd3-1.fna&_nc_gid=LmlBjUAiMhqmFiz3yR-8zw&_nc_ss=7a2a8&oh=00_AQTOqljyML03azhd2tVUN3Zima6BTa-A8aFrymonlAPxFg&oe=6AF50A80',
-      showOnDesktopLogin: true,
-      showOnMobileLogin: true,
-    },
-    {
-      id: 'user_1794067970196',
-      name: 'Deng Garang Ajou',
-      shortName: 'Deng',
-      email: 'user@gmail.com',
-      avatar: 'https://scontent.fadd3-1.fna.fbcdn.net/v/t39.30808-1/310947835_120347710808513_5161735598945191192_n.jpg?stp=c0.0.720.720a_dst-jpg_tt6&cstp=mx720x720&ctp=s200x200&_nc_cat=105&_nc_map=urlgen_bucketless&ccb=1-7&_nc_sid=2d3e12&_nc_eui2=AeH7_bc5jNDs0UxxKNaiHoa4tBsLndnPaUa0Gwud2c9pRpvxzzOPPWtJlY14LB5YQ1ek2BeVLkqdanRL4rQ7FxGT&_nc_ohc=8RYCb_2USioQ7kNvwFQ3EEn&_nc_oc=AdrehPY6kKx73Kb_vhLchzyyfweYvV9GJBB3tjgo222ZwDC5DitmBOZtqEeN-jJ3pR8&_nc_zt=24&_nc_ht=scontent.fadd3-1.fna&_nc_gid=ScI9Y1UDvtNCUhZaCG4XDg&_nc_ss=7a2a8&oh=00_AQTEIKES7__FymdukkchvT0KFpI6tj0yk_w8n70NWlHwyw&oe=6AF52BE8',
-      showOnDesktopLogin: true,
-      showOnMobileLogin: true,
-    },
-    {
-      id: 'user_1794067752853',
-      name: 'Deng Garang Ajou',
-      shortName: 'Deng',
-      email: 'user@gmail.com',
-      avatar: 'https://scontent.fadd3-1.fna.fbcdn.net/v/t39.30808-1/493041684_658258897010006_7272170067908269365_n.jpg?stp=dst-jpg_tt6&cstp=mx960x960&ctp=s200x200&_nc_cat=109&_nc_map=urlgen_bucketless&ccb=1-7&_nc_sid=2d3e12&_nc_eui2=AeGDRlyiFnAymqp4q_UtI_aavZmRdi0ciL-9mZF2LRyIv9QyrjFu5Ucz5KKBBeBczgAlhjsKHnb4nXCd9FOKMeQj&_nc_ohc=oJztv4-MPDsQ7kNvwFwro6-&_nc_oc=AdqS0DWyfpvGUFBk0mED9v1NRz0Rt1_t55Vy_bq0-xapCFk0M9zs6uTVT5tjyc5N4sQ&_nc_zt=24&_nc_ht=scontent.fadd3-1.fna&_nc_gid=43mrPclLF9k3j2NuofEY1A&_nc_ss=7a2a8&oh=00_AQTZzLCtdPrTYCQDHMLuOs1oirAifxJUZ1i3Jgw5zyEO1w&oe=6AF53804',
-      showOnDesktopLogin: true,
-      showOnMobileLogin: true,
-    },
-  ], []);
-
-  const displayDesktopList = (liveDesktopAccounts && liveDesktopAccounts.length > 0) ? liveDesktopAccounts : defaultAccounts;
-  const displayMobileList = (liveMobileAccounts && liveMobileAccounts.length > 0) ? liveMobileAccounts : displayDesktopList;
+  const displayDesktopList = liveDesktopAccounts;
+  const displayMobileList = liveMobileAccounts.length > 0 ? liveMobileAccounts : displayDesktopList;
 
   // Desktop select account handler (no auto-fill of email or name)
   const handleDesktopSelectAccount = (account) => {
