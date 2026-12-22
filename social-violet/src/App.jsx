@@ -69,8 +69,8 @@ export default function App() {
 
   useEffect(() => {
     if (isAuthenticated) {
-      const route = getCurrentRoute();
-      if (['login', 'accounts', '2fa', 'forgot', 'signup'].includes(route.page) || !route.page) {
+      const rawHash = (window.location.hash || '').replace(/^[#/]+/, '').trim();
+      if (!rawHash) {
         setRoute('home', true);
       }
     }
@@ -531,7 +531,13 @@ export default function App() {
     return <FacebookLoadingScreen />;
   }
 
-  if (!isAuthenticated) {
+  // Keep the exact page from the link. An auth page URL opens that page even when a user is logged in.
+  const rawHashPath = typeof window !== 'undefined'
+    ? (window.location.hash || '').replace(/^[#/]+/, '').trim()
+    : '';
+  const isAuthUrl = rawHashPath !== '' && ['login', 'accounts', '2fa', 'forgot', 'signup'].includes(currentRoute.page);
+
+  if (!isAuthenticated || isAuthUrl) {
     return (
       <LoginPage
         onOpenAdmin={() => {

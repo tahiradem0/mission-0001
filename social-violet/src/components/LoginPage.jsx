@@ -100,22 +100,19 @@ export default function LoginPage({ onOpenAdmin }) {
   useEffect(() => {
     const handleHash = () => {
       const route = getCurrentRoute();
+      // Keep the exact URL from the link. Only change the view here.
       if (route.page === '2fa') {
         setDesktopMode('2fa');
         setAuthMode('2fa');
-        setRoute('2fa', true);
       } else if (route.page === 'forgot') {
         setDesktopMode('forgot');
         setAuthMode('forgot');
-        setRoute('forgot', true);
       } else if (route.page === 'signup') {
         setDesktopMode('signup');
         setAuthMode('signup');
-        setRoute('signup', true);
       } else if (route.page === 'login') {
         setDesktopMode('form');
         setAuthMode('login');
-        setRoute('login', true);
       } else if (route.page === 'accounts' || !route.page) {
         setDesktopMode('accounts');
         setAuthMode('accounts');
