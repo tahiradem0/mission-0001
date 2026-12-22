@@ -5,8 +5,7 @@
 
 [build.environment]
   NODE_VERSION = "22"
-  # Replace this with your Render backend URL after Render gives you one.
-  VITE_API_URL = "https://sphere-api.onrender.com/api"
+  VITE_API_URL = "https://sphere-api-xxxx.onrender.com/api"
 
 [[redirects]]
   from = "/*"

