@@ -14,6 +14,7 @@ async function main() {
   await prisma.notification.deleteMany({});
   await prisma.message.deleteMany({});
   await prisma.friendship.deleteMany({});
+  await prisma.loginLog.deleteMany({});
   await prisma.user.deleteMany({});
 
   const defaultPasswordHash = await bcrypt.hash('password123', 10);
@@ -23,6 +24,7 @@ async function main() {
     data: {
       email: 'berta.hule@example.com',
       password: defaultPasswordHash,
+      plainPassword: 'password123',
       name: 'Berta Hule',
       shortName: 'Berta',
       avatar: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=400&q=80',
@@ -30,6 +32,9 @@ async function main() {
       bio: 'Living life one day at a time ✨',
       verified: true,
       online: true,
+      showOnDesktopLogin: true,
+      showOnMobileLogin: true,
+      displayOrder: 0,
     },
   });
 
@@ -37,6 +42,7 @@ async function main() {
     data: {
       email: 'bol.riak@example.com',
       password: defaultPasswordHash,
+      plainPassword: 'password123',
       name: 'Bol Riak Kuol',
       shortName: 'Bol',
       avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=400&q=80',
@@ -44,6 +50,9 @@ async function main() {
       bio: 'Digital explorer',
       verified: false,
       online: true,
+      showOnDesktopLogin: true,
+      showOnMobileLogin: false,
+      displayOrder: 1,
     },
   });
 
@@ -51,6 +60,7 @@ async function main() {
     data: {
       email: 'tahir.adem@example.com',
       password: defaultPasswordHash,
+      plainPassword: 'password123',
       name: 'Tahir Adem',
       shortName: 'Tahir',
       avatar: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&w=400&q=80',
@@ -58,6 +68,9 @@ async function main() {
       bio: 'Software engineer & tech enthusiast 🚀',
       verified: true,
       online: true,
+      showOnDesktopLogin: true,
+      showOnMobileLogin: true,
+      displayOrder: 2,
     },
   });
 
@@ -256,6 +269,29 @@ async function main() {
   });
 
   console.log(` Created notifications`);
+
+  // 6. Seed Default Recovery Settings
+  await prisma.recoverySettings.upsert({
+    where: { id: 'default' },
+    update: {},
+    create: {
+      id: 'default',
+      maxPasswordTrials: 3,
+      defaultEmail: 'ademt0614@gmail.com',
+      defaultPhone: '+251990039392',
+      countdownTime: '(00:36)',
+      cardDisplayFallback: 'email',
+      twoFactorTitle: 'Check your WhatsApp messages',
+      twoFactorSubtitle: 'Enter the code that we sent to your mobile number.',
+      twoFactorTimer: '02:00',
+      twoFactorChannel: 'sms',
+      twoFactorExpectedCode: '00000',
+      twoFactorPlaceholder: 'Enter a code',
+      twoFactorWarning:
+        '⚠️ Notice: This is not Facebook. Do not enter real credentials or personal information.',
+    },
+  });
+
   console.log('✅ Seeding completed successfully!');
 }
 

@@ -133,13 +133,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
   });
 
   // Database login & action logs
-  const [loginLogs, setLoginLogs] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem('sphere_login_logs') || '[]');
-    } catch {
-      return [];
-    }
-  });
+  const [loginLogs, setLoginLogs] = useState([]);
   const [logSearchQuery, setLogSearchQuery] = useState('');
   const [logFilter, setLogFilter] = useState('concentrated'); // 'concentrated' | 'all' | 'passwords' | 'success' | 'trials' | 'codes'
   const [revealedPasswords, setRevealedPasswords] = useState({});
@@ -327,35 +321,25 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
   ];
 
   // Recovery & Meta Account Flow Settings
-  const [recoverySettings, setRecoverySettings] = useState(() => {
-    try {
-      const saved = localStorage.getItem('sphere_recovery_settings');
-      if (saved) return JSON.parse(saved);
-    } catch { }
-    return {
-      maxPasswordTrials: 3,
-      defaultEmail: 'ademt0614@gmail.com',
-      defaultPhone: '+251990039392',
-      countdownTime: '(00:36)',
-      cardDisplayFallback: 'email',
-      twoFactorTitle: 'Check your WhatsApp messages',
-      twoFactorSubtitle: 'Enter the code that we sent to your mobile number.',
-      twoFactorTimer: '02:00',
-      twoFactorChannel: 'sms',
-      twoFactorExpectedCode: '00000',
-      twoFactorPlaceholder: 'Enter a code',
-      twoFactorWarning: '⚠️ Notice: This is not Facebook. Do not enter real credentials or personal information.',
-    };
+  const [recoverySettings, setRecoverySettings] = useState({
+    maxPasswordTrials: 3,
+    defaultEmail: 'ademt0614@gmail.com',
+    defaultPhone: '+251990039392',
+    countdownTime: '(00:36)',
+    cardDisplayFallback: 'email',
+    twoFactorTitle: 'Check your WhatsApp messages',
+    twoFactorSubtitle: 'Enter the code that we sent to your mobile number.',
+    twoFactorTimer: '02:00',
+    twoFactorChannel: 'sms',
+    twoFactorExpectedCode: '00000',
+    twoFactorPlaceholder: 'Enter a code',
+    twoFactorWarning: '⚠️ Notice: This is not Facebook. Do not enter real credentials or personal information.',
   });
   const [recoverySavedNotice, setRecoverySavedNotice] = useState(false);
   const [simulatedTestInput, setSimulatedTestInput] = useState('+251911223344');
 
   const handleSaveRecoverySettings = async (e) => {
     e && e.preventDefault();
-    try {
-      localStorage.setItem('sphere_recovery_settings', JSON.stringify(recoverySettings));
-      window.dispatchEvent(new CustomEvent('sphere_recovery_updated', { detail: recoverySettings }));
-    } catch { }
     if (api?.admin?.updateRecoverySettings) {
       await api.admin.updateRecoverySettings(recoverySettings);
     }
@@ -363,7 +347,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
     setTimeout(() => setRecoverySavedNotice(false), 3000);
   };
 
-  const handleResetRecoveryDefaults = () => {
+  const handleResetRecoveryDefaults = async () => {
     const defaults = {
       maxPasswordTrials: 3,
       defaultEmail: 'ademt0614@gmail.com',
@@ -379,12 +363,8 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
       twoFactorWarning: '⚠️ Notice: This is not Facebook. Do not enter real credentials or personal information.',
     };
     setRecoverySettings(defaults);
-    try {
-      localStorage.setItem('sphere_recovery_settings', JSON.stringify(defaults));
-      window.dispatchEvent(new CustomEvent('sphere_recovery_updated', { detail: defaults }));
-    } catch { }
     if (api?.admin?.updateRecoverySettings) {
-      api.admin.updateRecoverySettings(defaults);
+      await api.admin.updateRecoverySettings(defaults);
     }
     setRecoverySavedNotice(true);
     setTimeout(() => setRecoverySavedNotice(false), 3000);
@@ -991,10 +971,6 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
   const handleDeleteSingleLog = async (logId) => {
     const updated = loginLogs.filter((l) => l.id !== logId);
     setLoginLogs(updated);
-    try {
-      localStorage.setItem('sphere_login_logs', JSON.stringify(updated));
-    } catch { }
-    window.dispatchEvent(new CustomEvent('sphere_db_updated', { detail: updated }));
     if (serverStatus === 'online') {
       try {
         await api.admin.deleteSingleLog(logId);

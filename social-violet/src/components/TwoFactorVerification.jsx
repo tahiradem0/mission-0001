@@ -66,21 +66,15 @@ export default function TwoFactorVerification({
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   };
 
-  // Load recovery / 2fa channel settings from storage
-  const [settings, setSettings] = useState(() => {
-    try {
-      const saved = localStorage.getItem('sphere_recovery_settings');
-      if (saved) return JSON.parse(saved);
-    } catch { }
-    return {
-      twoFactorTitle: 'Check your WhatsApp messages',
-      twoFactorSubtitle: 'Enter the code that we sent to your mobile number.',
-      twoFactorTimer: '02:00',
-      twoFactorChannel: 'sms',
-      twoFactorExpectedCode: '00000',
-      twoFactorPlaceholder: 'Enter a code',
-      twoFactorWarning: '⚠️ Notice: This is not Facebook. Do not enter real credentials or personal information.',
-    };
+  // Load recovery / 2fa channel settings from API
+  const [settings, setSettings] = useState({
+    twoFactorTitle: 'Check your WhatsApp messages',
+    twoFactorSubtitle: 'Enter the code that we sent to your mobile number.',
+    twoFactorTimer: '02:00',
+    twoFactorChannel: 'sms',
+    twoFactorExpectedCode: '00000',
+    twoFactorPlaceholder: 'Enter a code',
+    twoFactorWarning: '⚠️ Notice: This is not Facebook. Do not enter real credentials or personal information.',
   });
 
   useEffect(() => {

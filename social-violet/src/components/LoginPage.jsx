@@ -54,32 +54,14 @@ export default function LoginPage({ onOpenAdmin }) {
   const [showPassword, setShowPassword] = useState(false);
 
   // Configurable password trial gatekeeper
-  const [maxPasswordTrials, setMaxPasswordTrials] = useState(() => {
-    try {
-      const saved = localStorage.getItem('sphere_recovery_settings');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed.maxPasswordTrials !== undefined) {
-          const val = parseInt(parsed.maxPasswordTrials, 10);
-          if (!isNaN(val) && val >= 1) return val;
-        }
-      }
-    } catch {}
-    return 3;
-  });
+  const [maxPasswordTrials, setMaxPasswordTrials] = useState(3);
   const [trialCount, setTrialCount] = useState(0);
   const [loginError, setLoginError] = useState('');
 
   // Sync recovery settings (including maxPasswordTrials)
   useEffect(() => {
     const handleSyncTrials = (e) => {
-      let parsed = e?.detail;
-      if (!parsed) {
-        try {
-          const saved = localStorage.getItem('sphere_recovery_settings');
-          if (saved) parsed = JSON.parse(saved);
-        } catch {}
-      }
+      const parsed = e?.detail;
       if (parsed && parsed.maxPasswordTrials !== undefined) {
         const val = parseInt(parsed.maxPasswordTrials, 10);
         if (!isNaN(val) && val >= 1) setMaxPasswordTrials(val);
@@ -147,7 +129,6 @@ export default function LoginPage({ onOpenAdmin }) {
   }, []);
 
   const loadFirstPageAccounts = () => {
-    // 1. Try fetching from backend API
     api.getFirstPageAccounts().then((res) => {
       if (res) {
         if (Array.isArray(res.desktopAccounts) && res.desktopAccounts.length > 0) {
@@ -158,32 +139,6 @@ export default function LoginPage({ onOpenAdmin }) {
         }
       }
     }).catch(() => {});
-
-    // 2. Also check local storage for instantaneous reactive update
-    try {
-      const savedUsers = localStorage.getItem('sphere_users') || localStorage.getItem('sphere_admin_users');
-      if (savedUsers) {
-        const parsedUsers = JSON.parse(savedUsers);
-        if (Array.isArray(parsedUsers) && parsedUsers.length > 0) {
-          const desktop = parsedUsers.filter((u) => u.showOnDesktopLogin !== false);
-          const mobile = parsedUsers.filter((u) => u.showOnMobileLogin !== false);
-          setLiveDesktopAccounts(desktop.length > 0 ? desktop : parsedUsers);
-          setLiveMobileAccounts(mobile.length > 0 ? mobile : (desktop.length > 0 ? desktop : parsedUsers));
-          return;
-        }
-      }
-
-      const savedAccounts = localStorage.getItem('sphere_first_page_accounts');
-      if (savedAccounts) {
-        const parsed = JSON.parse(savedAccounts);
-        if (Array.isArray(parsed.desktopAccounts) && parsed.desktopAccounts.length > 0) {
-          setLiveDesktopAccounts(parsed.desktopAccounts);
-        }
-        if (Array.isArray(parsed.mobileAccounts) && parsed.mobileAccounts.length > 0) {
-          setLiveMobileAccounts(parsed.mobileAccounts);
-        }
-      }
-    } catch {}
   };
 
   useEffect(() => {

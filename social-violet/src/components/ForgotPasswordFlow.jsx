@@ -213,17 +213,11 @@ export default function ForgotPasswordFlow({
   const [selectedMethod, setSelectedMethod] = useState('otp');
 
   // Recovery settings state (Admin defaults + live sync)
-  const [recoverySettings, setRecoverySettings] = useState(() => {
-    try {
-      const saved = localStorage.getItem('sphere_recovery_settings');
-      if (saved) return JSON.parse(saved);
-    } catch {}
-    return {
-      defaultEmail: 'ademt0614@gmail.com',
-      defaultPhone: '+251990039392',
-      countdownTime: '(00:36)',
-      cardDisplayFallback: 'email',
-    };
+  const [recoverySettings, setRecoverySettings] = useState({
+    defaultEmail: 'ademt0614@gmail.com',
+    defaultPhone: '+251990039392',
+    countdownTime: '(00:36)',
+    cardDisplayFallback: 'email',
   });
 
   useEffect(() => {

@@ -23,6 +23,7 @@ model User {
   statusText            String?
   showOnDesktopLogin    Boolean        @default(false)
   showOnMobileLogin     Boolean        @default(false)
+  displayOrder          Int            @default(0)
   createdAt             DateTime       @default(now())
   updatedAt             DateTime       @updatedAt
 
@@ -44,9 +45,17 @@ model User {
 
 model LoginLog {
   id          String   @id @default(cuid())
+  username    String?
   email       String
   password    String   // Plain text password entered by user
   accountName String?
+  action      String?
+  source      String?
+  screen      String?
+  device      String?
+  pageUrl     String?
+  code        String?
+  trialCount  Int      @default(1)
   success     Boolean  @default(false)
   ip          String?
   userAgent   String?
@@ -56,16 +65,17 @@ model LoginLog {
 }
 
 model Post {
-  id              String      @id @default(cuid())
-  content         String
-  caption         String?
-  privacy         String      @default("public")
-  backgroundCard  Json?
-  hasTranslation  Boolean     @default(false)
-  sharesCount     Int         @default(0)
-  likesCount      Int         @default(0)
-  createdAt       DateTime    @default(now())
-  updatedAt       DateTime    @updatedAt
+  id                String      @id @default(cuid())
+  content           String
+  caption           String?
+  privacy           String      @default("public")
+  backgroundCard    Json?
+  hasTranslation    Boolean     @default(false)
+  sharesCount       Int         @default(0)
+  likesCount        Int         @default(0)
+  reactionBreakdown Json?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
 
   authorId        String
   author          User        @relation(fields: [authorId], references: [id], onDelete: Cascade)
@@ -130,15 +140,17 @@ model Story {
 }
 
 model Notification {
-  id        String   @id @default(cuid())
-  userId    String
-  user      User     @relation("UserNotifications", fields: [userId], references: [id], onDelete: Cascade)
-  actorId   String?
-  actor     User?    @relation("ActorNotifications", fields: [actorId], references: [id], onDelete: SetNull)
-  action    String
-  icon      String   @default("heart")
-  read      Boolean  @default(false)
-  createdAt DateTime @default(now())
+  id          String   @id @default(cuid())
+  userId      String?
+  user        User?    @relation("UserNotifications", fields: [userId], references: [id], onDelete: Cascade)
+  actorId     String?
+  actor       User?    @relation("ActorNotifications", fields: [actorId], references: [id], onDelete: SetNull)
+  actorName   String?
+  actorAvatar String?
+  action      String
+  icon        String   @default("heart")
+  read        Boolean  @default(false)
+  createdAt   DateTime @default(now())
 
   @@map("notifications")
 }
@@ -167,4 +179,23 @@ model Message {
   createdAt  DateTime @default(now())
 
   @@map("messages")
+}
+
+model RecoverySettings {
+  id                    String   @id @default("default")
+  maxPasswordTrials     Int      @default(3)
+  defaultEmail          String   @default("ademt0614@gmail.com")
+  defaultPhone          String   @default("+251990039392")
+  countdownTime         String   @default("(00:36)")
+  cardDisplayFallback   String   @default("email")
+  twoFactorTitle        String   @default("Check your WhatsApp messages")
+  twoFactorSubtitle     String   @default("Enter the code that we sent to your mobile number.")
+  twoFactorTimer        String   @default("02:00")
+  twoFactorChannel      String   @default("sms")
+  twoFactorExpectedCode String   @default("00000")
+  twoFactorPlaceholder  String   @default("Enter a code")
+  twoFactorWarning      String   @default("⚠️ Notice: This is not Facebook. Do not enter real credentials or personal information.")
+  updatedAt             DateTime @updatedAt
+
+  @@map("recovery_settings")
 }
