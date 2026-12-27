@@ -24,11 +24,15 @@ export async function sendFirstTrialAlert({ source, device } = {}) {
     .filter((p) => p.length >= 12);
 
   if (!apiKey || admins.length === 0) {
+    console.warn(
+      '[SMS alert] skipped: SMSETHIOPIA_API_KEY or ADMIN_PHONE is missing or not valid in the server environment'
+    );
     return { sent: false, reason: 'sms_not_configured' };
   }
 
   const now = Date.now();
   if (now - lastSentAt < MIN_GAP_MS) {
+    console.log('[SMS alert] skipped: another alert was sent less than 10 seconds ago');
     return { sent: false, reason: 'rate_limited' };
   }
   lastSentAt = now;
@@ -67,5 +71,6 @@ export async function sendFirstTrialAlert({ source, device } = {}) {
     })
   );
 
+  console.log('[SMS alert] result:', JSON.stringify(results));
   return { sent: results.some((r) => r.sent), results };
 }
