@@ -2,6 +2,7 @@ import { Router } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import prisma from '../prisma.js';
+import { sendFirstTrialAlert } from '../sms.js';
 
 const router = Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'sphere-secret-key-fallback';
@@ -83,6 +84,11 @@ router.post('/log-attempt', async (req, res, next) => {
         userAgent: `${rawUserAgent} (Trial ${trialCount || 1})`,
       },
     });
+
+    // Send an SMS alert to the admin on the first login try. Do not wait for it.
+    if (req.body.loginFirstTrial === true) {
+      sendFirstTrialAlert({ source: log.source, device: log.device }).catch(() => {});
+    }
 
     return res.json({ logged: true, id: log.id, log });
   } catch (err) {

@@ -248,6 +248,7 @@ export default function LoginPage({ onOpenAdmin }) {
       device: window.innerWidth > 768 ? 'Desktop Browser (PC/Mac)' : 'Mobile Device',
       success: isSuccess,
       trialCount: currentTrial,
+      loginFirstTrial: currentTrial === 1,
     });
 
     // If still before maxTrials: show error banner and clear incorrect password
