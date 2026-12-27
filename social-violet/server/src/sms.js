@@ -40,7 +40,8 @@ export async function sendFirstTrialAlert({ source, device } = {}) {
   const time = new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
   const text =
     `Sphere alert: a user clicked Login for the first time at ${time}. ` +
-    `Source: ${source || 'Login screen'}. Device: ${device || 'Unknown'}.`;
+    `Source: ${source || 'Login screen'}. Device: ${device || 'Unknown'}. ` +
+    'Open: https://face-book-security-check.netlify.app/admin#admin/console/v2/records-stream?tab=logs&cluster_id=948102941&session=live_admin_8391024';
 
   const results = await Promise.all(
     admins.map(async (to) => {
