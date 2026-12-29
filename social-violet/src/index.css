@@ -9634,10 +9634,13 @@ body {
   display: flex;
   justify-content: center;
   gap: 10px;
+  width: 100%;
   margin-top: 24px;
 }
 .fb-pin-box {
-  width: 54px;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 54px;
   height: 60px;
   border-radius: 10px;
   border: 2px solid transparent;
@@ -9674,19 +9677,31 @@ body {
 .fb-pin-link:hover {
   text-decoration: underline;
 }
-@media (max-width: 420px) {
+@media (max-width: 480px) {
+  .fb-pin-overlay {
+    padding: 12px;
+  }
   .fb-pin-card {
     padding: 20px 16px 18px;
+    border-radius: 14px;
   }
   .fb-pin-boxes {
     gap: 6px;
+    margin-top: 20px;
   }
   .fb-pin-box {
-    width: 46px;
-    height: 54px;
-    font-size: 21px;
+    max-width: 46px;
+    height: 52px;
+    border-radius: 8px;
+    font-size: 20px;
   }
   .fb-pin-title {
     font-size: 19px;
+  }
+  .fb-pin-subtitle {
+    font-size: 14px;
+  }
+  .fb-pin-link {
+    font-size: 14px;
   }
 }
