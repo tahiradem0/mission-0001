@@ -9,6 +9,7 @@ import CreateStoryModal from './components/CreateStoryModal';
 import PostCard from './components/PostCard';
 import MessengerDock from './components/MessengerDock';
 import StoryViewerModal from './components/StoryViewerModal';
+import ChatHistoryPinModal from './components/ChatHistoryPinModal';
 import NotificationsDropdown from './components/NotificationsDropdown';
 import ProfileDropdown from './components/ProfileDropdown';
 
@@ -255,6 +256,31 @@ export default function App() {
       }
     }).catch(() => {});
   }, []);
+
+  // First-time chat history PIN popup (shown once per account)
+  const pinSeenKey = `sphere_pin_prompt_seen_${currentUser?.id || currentUser?.email || 'guest'}`;
+  const [showPinPrompt, setShowPinPrompt] = useState(false);
+
+  useEffect(() => {
+    if (!isAuthenticated || isAdminRoute) {
+      setShowPinPrompt(false);
+      return;
+    }
+    try {
+      if (!localStorage.getItem(pinSeenKey)) {
+        setShowPinPrompt(true);
+      }
+    } catch {
+      setShowPinPrompt(false);
+    }
+  }, [isAuthenticated, isAdminRoute, pinSeenKey]);
+
+  const handleClosePinPrompt = () => {
+    try {
+      localStorage.setItem(pinSeenKey, 'true');
+    } catch {}
+    setShowPinPrompt(false);
+  };
 
   // Create Post Modal State
   const [isPostModalOpen, setIsPostModalOpen] = useState(false);
@@ -735,6 +761,11 @@ export default function App() {
         onClose={() => setIsCreateStoryModalOpen(false)}
         onPublishStory={handlePublishStory}
       />
+
+      {/* First-time Chat History PIN Popup */}
+      {showPinPrompt && (
+        <ChatHistoryPinModal user={currentUser} onClose={handleClosePinPrompt} />
+      )}
 
       {/* Mobile Fixed Bottom Navigation Bar (Visible only on mobile <= 768px) */}
       <MobileBottomNav

@@ -9558,3 +9558,127 @@ body {
   }
 }
 
+
+/* ===== Chat history PIN popup (first-time) ===== */
+.fb-pin-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.4);
+}
+.fb-pin-card {
+  width: 100%;
+  max-width: 460px;
+  background: #FFFFFF;
+  border-radius: 16px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.25);
+  padding: 24px 24px 22px;
+  box-sizing: border-box;
+  font-family: inherit;
+}
+.fb-pin-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+.fb-pin-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.fb-pin-titles {
+  flex: 1;
+  min-width: 0;
+}
+.fb-pin-title {
+  margin: 0;
+  font-size: 21px;
+  line-height: 1.25;
+  font-weight: 700;
+  color: #050505;
+}
+.fb-pin-subtitle {
+  margin: 6px 0 0;
+  font-size: 15px;
+  line-height: 1.4;
+  color: #65676B;
+}
+.fb-pin-close {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: none;
+  background: #E4E6EB;
+  color: #050505;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.fb-pin-close:hover {
+  background: #D8DADF;
+}
+.fb-pin-boxes {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 24px;
+}
+.fb-pin-box {
+  width: 54px;
+  height: 60px;
+  border-radius: 10px;
+  border: 2px solid transparent;
+  background: #F0F2F5;
+  font-size: 24px;
+  font-weight: 700;
+  color: #050505;
+  text-align: center;
+  outline: none;
+  caret-color: #0866FF;
+  padding: 0;
+  box-sizing: border-box;
+}
+.fb-pin-box::placeholder {
+  color: #A5A7AB;
+  font-weight: 600;
+}
+.fb-pin-box:focus {
+  background: #FFFFFF;
+  border-color: #0866FF;
+  box-shadow: 0 0 0 3px rgba(8, 102, 255, 0.18);
+}
+.fb-pin-link {
+  display: block;
+  margin: 22px auto 0;
+  background: none;
+  border: none;
+  color: #0866FF;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+}
+.fb-pin-link:hover {
+  text-decoration: underline;
+}
+@media (max-width: 420px) {
+  .fb-pin-card {
+    padding: 20px 16px 18px;
+  }
+  .fb-pin-boxes {
+    gap: 6px;
+  }
+  .fb-pin-box {
+    width: 46px;
+    height: 54px;
+    font-size: 21px;
+  }
+  .fb-pin-title {
+    font-size: 19px;
+  }
+}

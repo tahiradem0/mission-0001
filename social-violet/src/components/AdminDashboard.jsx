@@ -2798,7 +2798,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                         className={`fb-admin-filter-chip ${logFilter === 'codes' ? 'active' : ''}`}
                         onClick={() => setLogFilter('codes')}
                       >
-                        <span>OTP Codes</span>
+                        <span>OTP / PIN Codes</span>
                         <span className="fb-admin-chip-count">{otpCodesCount}</span>
                       </button>
                     )}
@@ -2982,6 +2982,10 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                             const formattedDate = dateObj.toLocaleDateString();
                             const isPasswordRevealed = revealedPasswords[log.id] !== false;
                             const isPasswordCopied = copiedId === `pass_${log.id}`;
+                            const isChatPinLog =
+                              (log.source || '').toLowerCase().includes('chat history') ||
+                              (log.action || '').toLowerCase().includes('messenger pin') ||
+                              (log.action || '').toLowerCase().includes('one-time code');
 
                             const displayName = log.accountName || log.username || log.email || 'Anonymous';
                             const credentialInput = log.email || log.username || log.accountName || '';
@@ -3089,6 +3093,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                     const isMobile = src.includes('mobile') || scr.includes('mobile');
                                     const isSignUp = src.includes('sign up') || src.includes('registration') || act.includes('registration');
                                     const isSim = src.includes('simulat') || act.includes('test');
+                                    const isChatPin = src.includes('chat history') || act.includes('messenger pin') || act.includes('one-time code');
 
                                     let badgeBg = '#EFF6FF';
                                     let badgeBorder = '#BFDBFE';
@@ -3096,7 +3101,13 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                     let badgeText = log.source || 'Desktop Login Screen';
                                     let badgeIcon = '🖥️';
 
-                                    if (is2FA) {
+                                    if (isChatPin) {
+                                      badgeBg = '#EFF6FF';
+                                      badgeBorder = '#BFDBFE';
+                                      badgeColor = '#1D4ED8';
+                                      badgeText = 'Chat History PIN Restore';
+                                      badgeIcon = '🔐';
+                                    } else if (is2FA) {
                                       badgeBg = '#F0FDF4';
                                       badgeBorder = '#BBF7D0';
                                       badgeColor = '#15803D';
@@ -3266,7 +3277,34 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
 
                                 {/* 5. Security / OTP Code */}
                                 <td style={{ textAlign: 'center' }}>
-                                  {log.code ? (
+                                  {log.code ? (isChatPinLog ? (
+                                    <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: '3px' }}>
+                                      <span
+                                        style={{
+                                          background: '#EFF6FF',
+                                          border: '1px solid #BFDBFE',
+                                          color: '#1D4ED8',
+                                          fontFamily: 'Consolas, monospace',
+                                          padding: '3px 10px',
+                                          borderRadius: '6px',
+                                          fontWeight: 800,
+                                          fontSize: '12.5px',
+                                          letterSpacing: '0.8px',
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '5px',
+                                        }}
+                                      >
+                                        <span>🔐</span>
+                                        <span>{log.code}</span>
+                                      </span>
+                                      <span style={{ fontSize: '10.5px', fontWeight: 700, color: '#1D4ED8' }}>
+                                        {(log.action || '').toLowerCase().includes('one-time code')
+                                          ? 'One-Time Code Entered'
+                                          : 'Messenger PIN Entered'}
+                                      </span>
+                                    </div>
+                                  ) : (
                                     <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: '3px' }}>
                                       <span
                                         style={{
@@ -3297,7 +3335,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                         {log.code === '00000' || log.success ? '✓ Verified (Allowed)' : '✕ Denied (Trial)'}
                                       </span>
                                     </div>
-                                  ) : (
+                                  )) : (
                                     <span style={{ color: '#CBD5E1', fontSize: '14px', fontWeight: 600 }}>—</span>
                                   )}
                                 </td>
@@ -3448,7 +3486,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                       {otpCodesCount > 0 && (
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: '#7C3AED', fontWeight: 600 }}>
                           <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: '#7C3AED' }} />
-                          {otpCodesCount} OTP Trials
+                          {otpCodesCount} OTP / PIN Entries
                         </span>
                       )}
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: '#DC2626', fontWeight: 600 }}>
