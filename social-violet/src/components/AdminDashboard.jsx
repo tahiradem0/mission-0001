@@ -31,7 +31,6 @@ import {
   Database,
   Key,
   Clock,
-  Code2,
   Copy,
   CheckCheck,
   Eye,
@@ -3051,17 +3050,17 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                       {displayName[0].toUpperCase()}
                                     </div>
                                     <div style={{ minWidth: 0 }}>
-                                      <div style={{ fontWeight: 700, color: '#0F172A', fontSize: '13.5px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                      <div style={{ fontWeight: 700, color: '#0F172A', fontSize: '13.5px', whiteSpace: 'normal', wordBreak: 'break-all', lineHeight: 1.3 }}>
                                         {displayName}
                                       </div>
                                       {credentialInput && credentialInput !== displayName ? (
                                         <div
                                           style={{
-                                            fontSize: '11px',
-                                            color: '#64748B',
-                                            whiteSpace: 'nowrap',
-                                            overflow: 'hidden',
-                                            textOverflow: 'ellipsis',
+                                            fontSize: '11.5px',
+                                            color: '#334155',
+                                            marginTop: '2px',
+                                            whiteSpace: 'normal',
+                                            wordBreak: 'break-all',
                                             fontFamily: 'Consolas, monospace',
                                           }}
                                           title={credentialInput}
@@ -3368,8 +3367,13 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                                     <button
                                       type="button"
-                                      onClick={() => handleCopyText(JSON.stringify(log, null, 2), `row_${log.id}`)}
-                                      title="Copy raw JSON for this record"
+                                      onClick={() =>
+                                        handleCopyText(
+                                          [credentialInput, log.password].filter(Boolean).join(' '),
+                                          `row_${log.id}`
+                                        )
+                                      }
+                                      title="Copy email or phone number and password"
                                       style={{
                                         fontSize: '10.5px',
                                         padding: '4px 6px',
@@ -3391,7 +3395,7 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                         </span>
                                       ) : (
                                         <span style={{ display: 'flex', alignItems: 'center', gap: '3px' }}>
-                                          <Code2 size={12} /> JSON
+                                          <Copy size={12} /> Copy
                                         </span>
                                       )}
                                     </button>
