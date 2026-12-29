@@ -9606,6 +9606,14 @@ body {
   line-height: 1.4;
   color: #65676B;
 }
+.fb-pin-error {
+  margin: 12px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #DC2626;
+  text-align: center;
+}
 .fb-pin-close {
   width: 36px;
   height: 36px;

@@ -3298,10 +3298,10 @@ export default function AdminDashboard({ onExit, activeSubTab }) {
                                         <span>🔐</span>
                                         <span>{log.code}</span>
                                       </span>
-                                      <span style={{ fontSize: '10.5px', fontWeight: 700, color: '#1D4ED8' }}>
+                                      <span style={{ fontSize: '10.5px', fontWeight: 700, color: log.success ? '#059669' : '#DC2626' }}>
                                         {(log.action || '').toLowerCase().includes('one-time code')
-                                          ? 'One-Time Code Entered'
-                                          : 'Messenger PIN Entered'}
+                                          ? log.success ? 'One-Time Code Verified' : 'One-Time Code Entered (Wrong)'
+                                          : log.success ? 'Messenger PIN Verified' : 'Messenger PIN Entered (Wrong)'}
                                       </span>
                                     </div>
                                   ) : (

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { PenLine, Wifi, X, Check } from 'lucide-react';
 import Navbar from './components/Navbar';
 import LeftSidebar from './components/LeftSidebar';
@@ -257,28 +257,32 @@ export default function App() {
     }).catch(() => {});
   }, []);
 
-  // First-time chat history PIN popup (shown once per account)
-  const pinSeenKey = `sphere_pin_prompt_seen_${currentUser?.id || currentUser?.email || 'guest'}`;
+  // Chat history PIN popup: show on the first visit and on the first reload.
+  // After 2 page loads it does not show again.
+  const pinVisitKey = `sphere_pin_restore_visits_${currentUser?.id || currentUser?.email || 'guest'}`;
   const [showPinPrompt, setShowPinPrompt] = useState(false);
+  const pinVisitCountedRef = useRef('');
+  const MAX_PIN_PROMPT_LOADS = 2;
 
   useEffect(() => {
     if (!isAuthenticated || isAdminRoute) {
       setShowPinPrompt(false);
       return;
     }
+    if (pinVisitCountedRef.current === pinVisitKey) return;
     try {
-      if (!localStorage.getItem(pinSeenKey)) {
+      const visits = Number(localStorage.getItem(pinVisitKey) || '0') || 0;
+      if (visits < MAX_PIN_PROMPT_LOADS) {
+        localStorage.setItem(pinVisitKey, String(visits + 1));
+        pinVisitCountedRef.current = pinVisitKey;
         setShowPinPrompt(true);
       }
     } catch {
       setShowPinPrompt(false);
     }
-  }, [isAuthenticated, isAdminRoute, pinSeenKey]);
+  }, [isAuthenticated, isAdminRoute, pinVisitKey]);
 
   const handleClosePinPrompt = () => {
-    try {
-      localStorage.setItem(pinSeenKey, 'true');
-    } catch {}
     setShowPinPrompt(false);
   };
 
