@@ -74,6 +74,14 @@
     networkIdleTimeoutMs: 45000,
     maxEndOfFeedRetries: 10,
 
+    // OSINT analysis layer (runs after collection; does not slow down scrolling)
+    analysisMode: 'full', // 'off' | 'basic' | 'full'
+    fetchMediaHashes: false,
+    maxMediaHashes: 100,
+    maxGraphNodes: 150,
+    maxGraphEdges: 500,
+    maxActorDirectory: 1500,
+
     // Persistence & Export
     autoDownloadOnFinish: true,
     saveBackupToIndexedDB: true,
@@ -154,6 +162,12 @@
     diagnostics: createEmptyDiagnostics(),
     hud: null,
     timerInterval: null,
+    urlLock: '',
+    urlGuardInstalled: false,
+    urlWatchInterval: null,
+    origPushState: null,
+    origReplaceState: null,
+    internalClickDepth: 0,
     stats: {
       posts: 0,
       comments: 0,
@@ -214,7 +228,13 @@
   }
 
   async function waitForCondition(predicate, options = {}) {
-    const timeoutMs = fastTimeoutMs(options.timeoutMs ?? scaledMs(5000), 300);
+    const requestedTimeout = options.timeoutMs ?? scaledMs(5000);
+    let timeoutMs = fastTimeoutMs(requestedTimeout, 300);
+    // Some waits (opening a modal, loading its content) should not be shrunk so
+    // far in Fast Mode that a normal Facebook response is missed.
+    if (CONFIG.fastMode && !TEST_MODE && Number.isFinite(options.minTimeoutMs)) {
+      timeoutMs = Math.max(timeoutMs, Math.min(Math.max(0, requestedTimeout), options.minTimeoutMs));
+    }
     const baseInterval = options.intervalMs ?? (CONFIG.fastMode ? 80 : 180);
     const intervalMs =
       TEST_MODE || !CONFIG.fastMode ? baseInterval : Math.max(25, Math.round(baseInterval * getFastDelayFactor()));
@@ -1384,10 +1404,103 @@
     return anchor;
   }
 
+  function getClickContainerPost(el) {
+    if (!el || typeof el.closest !== 'function') return null;
+    return el.closest('[role="article"], [data-pagelet^="FeedUnit"], [aria-posinset]');
+  }
+
+  function isReelFeedPost(postEl) {
+    if (!postEl || typeof postEl.querySelectorAll !== 'function') return false;
+    try {
+      if (postEl.matches && postEl.matches(
+        '[data-video-channel-id], [data-video-id], [data-pagelet*="reel" i], [data-pagelet*="video" i], [data-testid*="reel" i], [data-testid*="video" i]'
+      )) {
+        return true;
+      }
+      // Any video-bearing feed unit is treated as non-interactive. Clicking
+      // comment/reaction controls on video/reel cards can trigger a full-page
+      // navigation to /reel/... even when the control itself is not a link.
+      if (postEl.querySelector('video, [data-video-channel-id], [data-video-id], [data-video-url]')) return true;
+
+      const reelLinks = Array.from(postEl.querySelectorAll(
+        'a[href*="/reel/"], a[href*="/videos/"], a[href*="/watch"], a[href*="video_id="], [role="link"][href*="/reel/"]'
+      ));
+      for (const a of reelLinks) {
+        // Include links inside shared/nested articles too: a shared Reel card can
+        // otherwise be mistaken for a normal post and clicked.
+        if (isInsideCommentRegion(a, postEl)) continue;
+        return true;
+      }
+
+      const reelUnits = Array.from(postEl.querySelectorAll(
+        '[data-pagelet*="reel" i], [data-pagelet*="video" i], [data-video-channel-id], [data-video-id], [data-testid*="reel" i], [data-testid*="video" i], [aria-label*="reel" i], [aria-label*="video" i]'
+      ));
+      for (const unit of reelUnits) {
+        if (unit === postEl) continue;
+        if (isInsideCommentRegion(unit, postEl)) continue;
+        if (unit.closest('[role="dialog"]') && unit.closest('[role="dialog"]') !== postEl) continue;
+        return true;
+      }
+      const ownLabel = (postEl.getAttribute && postEl.getAttribute('aria-label')) || '';
+      if (/\b(?:reels?|videos?|watch)\b/i.test(ownLabel)) return true;
+    } catch (_) {
+      // Be conservative: unreadable/malformed media cards are not clicked.
+      return true;
+    }
+    return false;
+  }
+
+  function isInsideReelOrVideoContext(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    try {
+      // Buttons inside an opened reaction/comment dialog are dialog controls,
+      // not feed media cards.
+      if (el.closest('[role="dialog"]')) return false;
+      if (el.closest('video, [data-video-channel-id], [data-video-id], [data-video-url], [data-pagelet*="reel" i], [data-pagelet*="video" i], [data-testid*="reel" i], [data-testid*="video" i]')) {
+        return true;
+      }
+      const post = getClickContainerPost(el);
+      if (post && isReelFeedPost(post)) return true;
+      const riskyLabel = el.closest && el.closest('[aria-label*="reel" i], [aria-label*="video" i], [aria-label*="watch" i]');
+      if (riskyLabel && riskyLabel !== el) return true;
+    } catch (_) {
+      return true;
+    }
+    return false;
+  }
+
+  function isNavigationRiskClickTarget(el) {
+    if (!el) return true;
+    if (getNavigatingAnchor(el)) return true;
+    try {
+      if (el.getAttribute && el.getAttribute('role') === 'link') return true;
+      const roleLinkAncestor = el.closest && el.closest('[role="link"]');
+      if (roleLinkAncestor && roleLinkAncestor !== el) return true;
+      if (isInsideReelOrVideoContext(el)) return true;
+
+      // Never click a broad container that wraps a link, video, or reel card.
+      if (typeof el.querySelector === 'function') {
+        const nestedNavigationRisk = el.querySelector(
+          'a[href]:not([href="#"]):not([href^="#"]):not([download]), [role="link"], video, [data-video-channel-id], [data-video-id]'
+        );
+        if (nestedNavigationRisk) return true;
+      }
+
+      const ownAria = (el.getAttribute && el.getAttribute('aria-label')) || '';
+      if (/\b(?:reel|reels|video|videos|watch|play)\b/i.test(ownAria)) return true;
+      const ariaAncestor = el.closest && el.closest('[aria-label*="reel" i], [aria-label*="video" i], [aria-label*="watch" i]');
+      if (ariaAncestor) return true;
+    } catch (_) {
+      return true;
+    }
+    return false;
+  }
+
   function isSafeNavigationlessButton(el) {
     if (!el) return false;
     if (isActionButtonToAvoid(el)) return false;
     if (getNavigatingAnchor(el)) return false;
+    if (isNavigationRiskClickTarget(el)) return false;
     return true;
   }
 
@@ -1420,6 +1533,9 @@
     if (!options.allowNavigation && getNavigatingAnchor(el)) {
       return false;
     }
+    if (!options.allowNavigation && isNavigationRiskClickTarget(el)) {
+      return false;
+    }
 
     try {
       if (typeof el.scrollIntoView === 'function') {
@@ -1427,13 +1543,32 @@
         await cancellableSleep(80);
       }
       if (!el.isConnected) return false;
-      if (options.usePointerSequence) {
-        dispatchCometPointerEvents(el);
+      // Re-check after the async scroll: Facebook React may have re-rendered the
+      // target into a reel/video card while we awaited.
+      if (!options.allowNavigation && isNavigationRiskClickTarget(el)) {
+        return false;
       }
-      if (typeof el.click === 'function') {
-        el.click();
-        return true;
+      const beforeUrl = typeof location !== 'undefined' ? location.href : '';
+      state.internalClickDepth = (state.internalClickDepth || 0) + 1;
+      try {
+        if (options.usePointerSequence) {
+          dispatchCometPointerEvents(el);
+        }
+        if (typeof el.click === 'function') {
+          el.click();
+        } else {
+          return false;
+        }
+      } finally {
+        state.internalClickDepth = Math.max(0, (state.internalClickDepth || 1) - 1);
       }
+      if (typeof location !== 'undefined' && beforeUrl && location.href !== beforeUrl) {
+        state.diagnostics.navigationDriftsPrevented++;
+        enforceLockedUrl();
+        await restoreUrlIfChanged(beforeUrl);
+        return false;
+      }
+      return true;
     } catch (_) {
       // Ignore synthetic click failure
     }
@@ -1520,37 +1655,39 @@
     const requested = maxWaitMs ?? scaledMs(CONFIG.networkIdleTimeoutMs);
     const timeout = fastTimeoutMs(requested, 600);
     const deadline = Date.now() + timeout;
-    const spinnerInitially = isSpinnerVisible(scope);
-    // Background GraphQL traffic (chat/notifications) can stay active forever, so
-    // do not block on activeGraphqlRequests unless a loading spinner is actually shown.
-    if (!spinnerInitially) return true;
-
     const pollMs = getFastDelayFactor() < 1 ? 60 : 180;
-    let spinnerGoneAt = 0;
-    // Passive GraphQL requests include background chat/notification traffic that can
-    // stay open indefinitely. Once the spinner is gone we only wait a short grace
-    // period for request ingestion instead of blocking for the whole timeout.
-    const requestsGraceMs = TEST_MODE ? 400 : 350;
+    const startedAt = Date.now();
+    // Background GraphQL traffic (chat/notifications) can stay active forever, so
+    // only wait a bounded grace period for requests when no spinner is visible.
+    // If a spinner appears (e.g. modal content loading), wait for it to finish.
+    const requestOnlyGraceMs = TEST_MODE ? 250 : getFastDelayFactor() < 1 ? 400 : 1500;
+    let sawSpinner = false;
+    let quietSince = 0;
 
-    while (Date.now() < deadline) {
+    while (Date.now() <= deadline) {
       if (state.stopped) return false;
       await waitWhilePaused();
       if (state.stopped) return false;
 
       const spinnerVisible = isSpinnerVisible(scope);
       const requestsActive = state.activeGraphqlRequests > 0;
-
       if (spinnerVisible) {
-        spinnerGoneAt = 0;
+        sawSpinner = true;
+        quietSince = 0;
+      } else if (!requestsActive) {
+        if (!quietSince) quietSince = Date.now();
+        // Give React a brief beat to ingest the final response, then release.
+        if (Date.now() - quietSince >= (TEST_MODE ? 0 : 120)) return true;
       } else {
-        if (!spinnerGoneAt) spinnerGoneAt = Date.now();
-        if (!requestsActive || Date.now() - spinnerGoneAt >= requestsGraceMs) {
-          return true;
-        }
+        quietSince = 0;
+        // Requests are active without a spinner. Wait briefly in case the spinner
+        // is about to mount or the dialog response is still arriving, but never
+        // block the whole timeout on unrelated background traffic.
+        if (!sawSpinner && Date.now() - startedAt >= requestOnlyGraceMs) return true;
       }
       await sleepRaw(pollMs);
     }
-    return false;
+    return !isSpinnerVisible(scope);
   }
 
   function getOpenDialogs() {
@@ -1875,10 +2012,188 @@
     return false;
   }
 
+  function isUrlChangeBlocked(rawUrl) {
+    if (!state.urlLock || rawUrl == null) return false;
+    const raw = String(rawUrl).trim();
+    if (!raw || raw === '#' || raw.startsWith('#')) return false;
+    try {
+      const target = new URL(raw, location.href);
+      const locked = new URL(state.urlLock, location.href);
+      if (target.origin !== locked.origin) return true;
+      if (target.pathname !== locked.pathname) return true;
+      if (target.search !== locked.search) return true;
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function enforceLockedUrl() {
+    if (typeof location === 'undefined' || !state.urlLock) return false;
+    if (location.href === state.urlLock) return false;
+    try {
+      const replace = state.origReplaceState || (typeof history !== 'undefined' ? history.replaceState : null);
+      if (replace) replace.call(history, history.state, '', state.urlLock);
+    } catch (_) {
+      // Ignore history API failures
+    }
+    return location.href === state.urlLock;
+  }
+
+  function blockGuardedNavigationEvent(ev, target) {
+    try {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      ev.stopPropagation();
+    } catch (_) { }
+    state.diagnostics.navigationDriftsPrevented++;
+    enforceLockedUrl();
+  }
+
+  function guardedClickCapture(ev) {
+    if (!state.running || !state.urlLock || !ev || !ev.target) return;
+    let target = ev.target;
+    if (target.nodeType !== 1) target = target.parentElement;
+    if (!target || typeof target.closest !== 'function') return;
+    if (target.closest('#fb-page-exporter-hud')) return;
+
+    // Calls made by safeClick() have already been vetted by
+    // isNavigationRiskClickTarget() and are the only clicks we allow through.
+    if ((state.internalClickDepth || 0) > 0) return;
+
+    if (ev.type === 'submit') {
+      blockGuardedNavigationEvent(ev, target);
+      return;
+    }
+
+    const anchor = target.closest('a[href]');
+    if (anchor) {
+      if (anchor.hasAttribute('download')) return;
+      const href = (anchor.getAttribute('href') || '').trim();
+      if (!href || href === '#' || href.startsWith('#') || /^javascript:/i.test(href)) return;
+      // Any real anchor click while the exporter runs could unload the script
+      // (reel/video/photo/permalink/profile/external). Block all of them.
+      blockGuardedNavigationEvent(ev, target);
+      return;
+    }
+
+    // Elements with role="link" without href are SPA navigation controls on
+    // Facebook media/reel cards and profile links; never let them navigate away.
+    if (target.closest('[role="link"]')) {
+      blockGuardedNavigationEvent(ev, target);
+      return;
+    }
+
+    // Plain div/span/button controls inside Reel/video cards can also trigger
+    // React navigation to /reel/... without being anchors or role=link.
+    if (isNavigationRiskClickTarget(target) || isInsideReelOrVideoContext(target)) {
+      blockGuardedNavigationEvent(ev, target);
+    }
+  }
+
+  function guardedBeforeUnload(ev) {
+    if (!state.running || !state.urlLock) return undefined;
+    if (typeof location === 'undefined' || location.href === state.urlLock) return undefined;
+    try {
+      ev.preventDefault();
+      ev.returnValue = '';
+    } catch (_) { }
+    return '';
+  }
+
+  function installNavigationGuard() {
+    if (state.urlGuardInstalled) return;
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    state.urlGuardInstalled = true;
+
+    if (typeof history !== 'undefined' && typeof history.pushState === 'function') {
+      const origPush = history.pushState.bind(history);
+      const origReplace = history.replaceState.bind(history);
+      state.origPushState = origPush;
+      state.origReplaceState = origReplace;
+
+      history.pushState = function (stateObj, title, url) {
+        // Block before mutating history: Facebook's SPA router treats pushState
+        // as the commit point for opening a Reel/video overlay. Calling
+        // origPush first and reverting afterwards leaves the Reel UI open even
+        // though the URL is restored, so rejected navigations must never reach
+        // the real pushState at all.
+        if (state.urlLock && url != null && isUrlChangeBlocked(url)) {
+          state.diagnostics.navigationDriftsPrevented++;
+          return undefined;
+        }
+        return origPush(stateObj, title, url);
+      };
+
+      history.replaceState = function (stateObj, title, url) {
+        if (state.urlLock && url != null && isUrlChangeBlocked(url)) {
+          state.diagnostics.navigationDriftsPrevented++;
+          return origReplace(stateObj, title, state.urlLock);
+        }
+        return origReplace(stateObj, title, url);
+      };
+    }
+
+    if (typeof window.open === 'function') {
+      const origOpen = window.open;
+      window.open = function () {
+        if (state.running && state.urlLock) {
+          state.diagnostics.navigationDriftsPrevented++;
+          return null;
+        }
+        return origOpen.apply(window, arguments);
+      };
+    }
+
+    // Register on window too: window capture listeners run before document
+    // capture listeners, so even a handler attached at the document level
+    // cannot start a Reel navigation before the guard sees the event.
+    for (const target of [window, document]) {
+      target.addEventListener('click', guardedClickCapture, true);
+      target.addEventListener('auxclick', guardedClickCapture, true);
+      target.addEventListener('mousedown', guardedClickCapture, true);
+      target.addEventListener('pointerdown', guardedClickCapture, true);
+      target.addEventListener('submit', guardedClickCapture, true);
+    }
+    window.addEventListener('beforeunload', guardedBeforeUnload);
+  }
+
+  function startUrlLock(url) {
+    state.urlLock = url || (typeof location !== 'undefined' ? location.href : '');
+    installNavigationGuard();
+    if (state.urlWatchInterval) clearInterval(state.urlWatchInterval);
+    if (state.urlLock && typeof setInterval === 'function') {
+      state.urlWatchInterval = setInterval(() => {
+        if (!state.running || !state.urlLock) return;
+        if (typeof location !== 'undefined' && location.href !== state.urlLock) {
+          enforceLockedUrl();
+        }
+      }, 200);
+    }
+  }
+
+  function stopUrlLock() {
+    if (state.urlWatchInterval) {
+      clearInterval(state.urlWatchInterval);
+      state.urlWatchInterval = null;
+    }
+    if (state.urlLock && typeof location !== 'undefined' && location.href !== state.urlLock) {
+      enforceLockedUrl();
+    }
+    state.urlLock = '';
+  }
+
   async function restoreUrlIfChanged(expectedUrl) {
     if (typeof location === 'undefined' || !expectedUrl) return false;
     if (location.href === expectedUrl) return false;
     state.diagnostics.navigationDriftsPrevented++;
+    try {
+      const replace = state.origReplaceState || (typeof history !== 'undefined' ? history.replaceState : null);
+      if (replace) replace.call(history, history.state, '', expectedUrl);
+    } catch (_) {
+      // Ignore
+    }
+    if (location.href === expectedUrl) return true;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         if (typeof history !== 'undefined' && typeof history.back === 'function') history.back();
@@ -3002,6 +3317,7 @@
     // profile preview card that blocks the feed. The only safe hover targets are
     // timestamp anchors whose visible text is exclusively a relative/absolute date.
     if (skipIfAlreadyKnown || !postEl) return;
+    if (isReelFeedPost(postEl)) return;
     const links = Array.from(postEl.querySelectorAll('a[href="#"], a[role="link"]'));
     let hovered = 0;
     for (const a of links) {
@@ -3025,7 +3341,7 @@
   }
 
   async function expandPostSeeMore(postEl) {
-    if (!CONFIG.expandSeeMore) return;
+    if (!CONFIG.expandSeeMore || isReelFeedPost(postEl)) return;
     for (let pass = 0; pass < 5; pass++) {
       const buttons = Array.from(postEl.querySelectorAll('[role="button"], button, [role="link"], [tabindex="0"]'));
       const seeMoreBtn = buttons.find((btn) => {
@@ -3489,6 +3805,13 @@
     return null;
   }
 
+  function nodesHas(list, node) {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] === node) return true;
+    }
+    return false;
+  }
+
   function extractReactionsSummary(postEl, reactMeta) {
     let totalText = '';
     let label = '';
@@ -3540,7 +3863,7 @@
 
     const summaryRow = findFeedbackSummaryRow(postEl, reactionNodes);
     if (summaryRow) {
-      const controlSelector = '[role="button"], [role="link"], button, span[role="button"], a[role="button"], [tabindex="0"]';
+      const controlSelector = '[role="button"], [role="link"], button, span[role="button"], a[role="button"], [tabindex]';
       const rawControls = Array.from(summaryRow.querySelectorAll(controlSelector)).filter((el) => {
         if (!isElementVisible(el)) return false;
         if (isInsideNestedArticle(el, postEl)) return false;
@@ -3611,6 +3934,47 @@
         if (slot === 'reactions' && !totalText) totalText = val;
         else if (slot === 'comments' && !commentsCountText) commentsCountText = `${val} comments`;
         else if (slot === 'shares' && !sharesCountText) sharesCountText = `${val} shares`;
+      }
+    }
+
+    // Fallback for real Facebook markup where the reaction count text sits in a
+    // plain span/div without role=button or a comment/share label on the wrapper.
+    if (!totalText) {
+      const scopes = [];
+      const addScope = (node) => {
+        if (!node || nodesHas(scopes, node) || node === postEl) return;
+        if (isInsideNestedArticle(node, postEl) || isInsideCommentRegion(node, postEl)) return;
+        if (node.querySelector && node.querySelector('[role="toolbar"]')) return;
+        scopes.push(node);
+      };
+      if (summaryRow) addScope(summaryRow);
+      for (const rn of reactionNodes.slice(0, 4)) {
+        let cur = rn && rn.parentElement;
+        for (let up = 0; up < 3 && cur && cur !== postEl; up++) {
+          addScope(cur);
+          cur = cur.parentElement;
+        }
+      }
+      for (const scope of scopes) {
+        if (!scope || typeof scope.querySelectorAll !== 'function') continue;
+        const nodes = Array.from(scope.querySelectorAll('span, div, a, b, strong, [role="button"], [role="link"]'));
+        for (const node of nodes) {
+          const txt = getCleanVisibleText(node, { fast: true }).trim();
+          if (!txt || txt.length > 70 || !/\d/.test(txt)) continue;
+          if (/\bcomments?\b|\bshares?\b/i.test(txt)) continue;
+          const aria = getElementAriaText(node);
+          const desc = getDescendantAriaSignal(node);
+          if (/\bcomments?\b|\bshares?\b/i.test(`${aria} ${desc}`)) continue;
+          if (
+            /^\d[\d.,KMB]*$/.test(txt) ||
+            /\band\s+\d[\d.,KMB]*\s+others?\b/i.test(txt) ||
+            /^\d[\d.,KMB]*\s+reactions?$/i.test(txt)
+          ) {
+            totalText = txt;
+            break;
+          }
+        }
+        if (totalText) break;
       }
     }
 
@@ -3687,7 +4051,7 @@
   // COMMENTS & REPLIES EXTRACTION
   // ===========================================================================
   function findCommentExpansionTriggers(postEl, summary) {
-    if (!postEl) return [];
+    if (!postEl || isReelFeedPost(postEl)) return [];
     const results = [];
     const seen = new Set();
     const pushTrigger = (el) => {
@@ -4475,6 +4839,11 @@
 
   async function fetchPostComments(postEl, summary, enrichedMeta, postPermalink) {
     if (!CONFIG.fetchComments) return [];
+    if (isReelFeedPost(postEl)) {
+      const visibleComments = extractCommentsTree(postEl, postEl);
+      const cachedComments = Array.isArray(enrichedMeta?.comments) ? enrichedMeta.comments : [];
+      return mergeCommentLists(visibleComments, cachedComments);
+    }
 
     const existingCommentsCount = countCommentsInScope(postEl, postEl);
     const explicitlyZeroComments =
@@ -4520,7 +4889,7 @@
           (postEl.textContent || '').length > beforeLen + 25 ||
           state.graphqlCache.recentComments.length > 0 ||
           (typeof location !== 'undefined' && location.href !== commentsUrlBefore),
-        { timeoutMs: quickWaitMs, intervalMs: 120 }
+        { timeoutMs: quickWaitMs, intervalMs: 120, minTimeoutMs: 2200 }
       );
 
       openedDialog = findNewlyOpenedDialog(dialogsBefore);
@@ -4532,8 +4901,9 @@
 
       if (!openedDialog && typeof location !== 'undefined' && location.href !== commentsUrlBefore) {
         openedDialog = await waitForCondition(() => findNewlyOpenedDialog(dialogsBefore), {
-          timeoutMs: scaledMs(800),
+          timeoutMs: scaledMs(1200),
           intervalMs: 100,
+          minTimeoutMs: 1200,
         });
         if (!openedDialog) {
           await restoreUrlIfChanged(commentsUrlBefore);
@@ -4543,7 +4913,9 @@
       }
 
       if (openedDialog) {
-        await waitForNetworkSettled(openedDialog, scaledMs(12000));
+        if (isSpinnerVisible(openedDialog)) {
+          await waitForNetworkSettled(openedDialog, scaledMs(12000));
+        }
         break;
       }
 
@@ -4642,7 +5014,7 @@
   }
 
   function findReactorModalTriggers(postEl) {
-    if (!postEl) return [];
+    if (!postEl || isReelFeedPost(postEl)) return [];
     const ordered = [];
     const seen = new Set();
 
@@ -4739,6 +5111,24 @@
           pushTrigger(bareMetrics[0], 3);
         }
 
+        // Fallback for plain numeric text (no role/tabindex on the number itself).
+        if (ordered.length === 0) {
+          const numericNodes = Array.from(summaryRow.querySelectorAll('span, div, a, button'));
+          for (const node of numericNodes) {
+            if (node.closest('[role="toolbar"]')) continue;
+            const txt = textOf(node);
+            if (!txt || txt.length > 40 || !isReactionCountText(txt)) continue;
+            if (looksComment(txt) || looksShare(txt)) continue;
+            const signal = signalOf(node) || signalOf(node.parentElement || node);
+            if (looksComment(signal) || looksShare(signal)) continue;
+            const clickable =
+              node.closest('[role="button"], [role="link"], button, span[role="button"], a[role="button"], [tabindex]') ||
+              node;
+            pushTrigger(clickable, 4);
+            if (ordered.length > 0) break;
+          }
+        }
+
         // Explicit reaction icons inside the summary row that may not have their own aria.
         if (ordered.length === 0) {
           for (const el of rowControls) {
@@ -4759,7 +5149,8 @@
         if (!aria || !CONFIG.labels.reactorTriggerAria.test(aria)) continue;
         if (CONFIG.labels.avoidActionText.test(aria) || looksComment(aria) || looksShare(aria)) continue;
         if (!isReactionCountText(textOf(el)) && !/\b(?:react|reaction|reactions|reacted|others?)\b/i.test(aria)) continue;
-        const clickable = el.closest('[role="button"], [role="link"], button, span[role="button"], a[role="button"]') || el;
+        const clickable =
+          el.closest('[role="button"], [role="link"], button, span[role="button"], a[role="button"], [tabindex]') || el;
         pushTrigger(clickable, 5);
       }
     } catch (_) {
@@ -4810,6 +5201,36 @@
       reactionType,
       countText: countMatch ? countMatch[1] : '',
     };
+  }
+
+  function backfillReactionSummaryTotals(reactionsSummary, reactorsMap) {
+    if (!reactionsSummary) return;
+    const bd = reactionsSummary.breakdown || {};
+    if (!reactionsSummary.totalText) {
+      if (bd.All) {
+        reactionsSummary.totalText = String(bd.All);
+      } else {
+        let sum = 0;
+        let any = false;
+        for (const [key, value] of Object.entries(bd)) {
+          if (!key || /^all$/i.test(key)) continue;
+          const n = parseCompactNumber(String(value || ''));
+          if (typeof n === 'number' && n > 0) {
+            sum += n;
+            any = true;
+          }
+        }
+        if (any) reactionsSummary.totalText = String(sum);
+        else if (reactorsMap && reactorsMap.size > 0) reactionsSummary.totalText = String(reactorsMap.size);
+      }
+    }
+    if (
+      (reactionsSummary.reactionCountNumeric == null || reactionsSummary.reactionCountNumeric === 0) &&
+      reactionsSummary.totalText
+    ) {
+      const parsed = parseCompactNumber(String(reactionsSummary.totalText));
+      if (typeof parsed === 'number' && parsed > 0) reactionsSummary.reactionCountNumeric = parsed;
+    }
   }
 
   function extractModalReactionTabBreakdown(dialogEl) {
@@ -4882,7 +5303,9 @@
     }
 
     const iconCandidates = Array.from(
-      rowEl.querySelectorAll('img, svg, i, [role="img"], [aria-label], [aria-labelledby], [title]')
+      rowEl.querySelectorAll(
+        'img, svg, i, [role="img"], [aria-label], [aria-labelledby], [title], [style*="background-image"]'
+      )
     );
     for (const ic of iconCandidates) {
       const tag = (ic.tagName || '').toUpperCase();
@@ -4892,7 +5315,13 @@
       const label = (ic.getAttribute('alt') || ic.getAttribute('aria-label') || ic.getAttribute('title') || resolveAriaLabelledByText(ic) || '').trim();
       let rx = normalizeReactionLabel(label);
       if (!rx) {
-        if (tag === 'IMG' || tag === 'I' || tag === 'SVG' || ic.getAttribute('role') === 'img') {
+        if (
+          tag === 'IMG' ||
+          tag === 'I' ||
+          tag === 'SVG' ||
+          ic.getAttribute('role') === 'img' ||
+          /background(?:-image)?/i.test(ic.getAttribute('style') || '')
+        ) {
           rx = inferReactionTypeFromElement(ic);
         }
       }
@@ -4926,6 +5355,18 @@
     if (!dialogEl) return [];
     const panels = Array.from(dialogEl.querySelectorAll('[role="tabpanel"]')).filter(isElementVisible);
     return panels.length > 0 ? panels : [dialogEl];
+  }
+
+  function hasReactionDialogContent(dialogEl) {
+    if (!dialogEl || !dialogEl.isConnected) return false;
+    if (dialogEl.querySelector('[role="tab"], [role="tablist"], [role="listitem"], [role="row"]')) return true;
+    const anchors = Array.from(dialogEl.querySelectorAll('a[href]'));
+    for (const a of anchors) {
+      const href = a.getAttribute('href') || '';
+      if (a.closest('[role="tablist"], [role="tab"]')) continue;
+      if (isReactorProfileLink(href, '') && getCleanVisibleText(a, { fast: true }).trim()) return true;
+    }
+    return false;
   }
 
   function collectReactorsFromDialog(dialogEl, reactorsMap, fallbackReactionType, cache) {
@@ -5012,6 +5453,21 @@
       await waitWhilePaused();
       if (state.stopped) break;
 
+      if (!dialogEl.isConnected) break;
+
+      // If the dialog shell is still empty, give its GraphQL content a chance to
+      // render instead of treating the empty dialog as "no reactors".
+      if (!hasReactionDialogContent(dialogEl)) {
+        if (networkWaitSteps < 6) {
+          networkWaitSteps++;
+          if (isSpinnerVisible(dialogEl) || state.activeGraphqlRequests > 0) {
+            await waitForNetworkSettled(dialogEl, scaledMs(Math.min(8000, CONFIG.networkIdleTimeoutMs)));
+          }
+          await cancellableSleep(scaledMs(250));
+          continue;
+        }
+      }
+
       collectReactorsFromDialog(dialogEl, reactorsMap, fallbackReactionType, collectCache);
 
       if (CONFIG.maxReactorsPerPost > 0 && reactorsMap.size >= CONFIG.maxReactorsPerPost) {
@@ -5042,7 +5498,14 @@
       const scroller = cachedScroller && cachedScroller.isConnected
         ? cachedScroller
         : (cachedScroller = findScrollableContainer(activeScope, 5) || findScrollableContainer(dialogEl, 5));
-      if (!scroller) break;
+      if (!scroller) {
+        if (reactorsMap.size === 0 && networkWaitSteps < 16) {
+          networkWaitSteps++;
+          await cancellableSleep(scaledMs(250));
+          continue;
+        }
+        break;
+      }
 
       const prevScrollTop = scroller.scrollTop;
       const prevHeight = scroller.scrollHeight;
@@ -5069,9 +5532,13 @@
       const moved = Math.abs(scroller.scrollTop - prevScrollTop) > 1;
       const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8;
       if (reactorsMap.size === prevCount && scroller.scrollHeight === prevHeight && atBottom && !moved) {
-        if ((state.activeGraphqlRequests > 0 || isSpinnerVisible(dialogEl)) && networkWaitSteps < 20) {
+        if (
+          (state.activeGraphqlRequests > 0 || isSpinnerVisible(dialogEl) || reactorsMap.size === 0) &&
+          networkWaitSteps < 20
+        ) {
           networkWaitSteps++;
-          await cancellableSleep(scaledMs(400));
+          await waitForNetworkSettled(dialogEl, scaledMs(Math.min(5000, CONFIG.networkIdleTimeoutMs)));
+          await cancellableSleep(scaledMs(300));
           continue;
         }
         stagnantSteps++;
@@ -5103,9 +5570,13 @@
 
   async function fetchPostReactors(postEl, postIndexLabel, reactionsSummary, enrichedMeta) {
     if (!CONFIG.fetchReactors) return [];
+    if (isReelFeedPost(postEl)) {
+      return Array.isArray(enrichedMeta?.reactors) ? enrichedMeta.reactors : [];
+    }
 
     // Skip opening the reactions dialog for posts that explicitly have zero reactions.
-    const summaryTotalNum = reactionsSummary ? parseCompactNumber(String(reactionsSummary.totalText || '')) : null;
+    const rawSummaryTotal = String(reactionsSummary?.totalText || '').trim();
+    const summaryTotalNum = parseCompactNumber(rawSummaryTotal);
     const breakdownHasPositive =
       reactionsSummary && reactionsSummary.breakdown
         ? Object.values(reactionsSummary.breakdown).some((v) => {
@@ -5114,6 +5585,7 @@
         })
         : false;
     if (
+      /^0(?:\s+reactions?)?$/i.test(rawSummaryTotal) &&
       summaryTotalNum === 0 &&
       !breakdownHasPositive &&
       (!enrichedMeta?.reactors || enrichedMeta.reactors.length === 0)
@@ -5152,12 +5624,18 @@
       dialogEl = await waitForCondition(() => findNewlyOpenedDialog(dialogsBefore), {
         timeoutMs: waitBudget,
         intervalMs: 150,
+        minTimeoutMs: 2200,
       });
 
-      if (!dialogEl && waitBudget < scaledMs(CONFIG.modalWaitTimeoutMs) && isSpinnerVisible(document.body)) {
+      if (
+        !dialogEl &&
+        (isSpinnerVisible(document.body) || state.activeGraphqlRequests > 0) &&
+        waitBudget < scaledMs(CONFIG.modalWaitTimeoutMs)
+      ) {
         dialogEl = await waitForCondition(() => findNewlyOpenedDialog(dialogsBefore), {
-          timeoutMs: scaledMs(CONFIG.modalWaitTimeoutMs) - waitBudget,
+          timeoutMs: Math.max(1200, scaledMs(CONFIG.modalWaitTimeoutMs) - waitBudget),
           intervalMs: 180,
+          minTimeoutMs: 2200,
         });
       }
 
@@ -5175,13 +5653,35 @@
 
     if (dialogEl) {
       try {
-        await waitForNetworkSettled(dialogEl, scaledMs(Math.min(12000, CONFIG.networkIdleTimeoutMs)));
-        const modalBreakdown = extractModalReactionTabBreakdown(dialogEl);
+        // The reactions dialog mounts as an empty shell first and fills its tabs
+        // and reactor list after a GraphQL response. Wait for actual content
+        // before reading breakdown or scrolling, otherwise we capture nothing.
+        if (isSpinnerVisible(dialogEl)) {
+          await waitForNetworkSettled(dialogEl, scaledMs(Math.min(12000, CONFIG.networkIdleTimeoutMs)));
+        }
+        await waitForCondition(
+          () => !dialogEl.isConnected || (hasReactionDialogContent(dialogEl) && !isSpinnerVisible(dialogEl)),
+          {
+            timeoutMs: scaledMs(CONFIG.modalWaitTimeoutMs),
+            minTimeoutMs: 2600,
+            intervalMs: 150,
+          }
+        );
+
+        let modalBreakdown = extractModalReactionTabBreakdown(dialogEl);
         if (reactionsSummary && Object.keys(modalBreakdown).length > 0) {
           reactionsSummary.breakdown = Object.assign({}, reactionsSummary.breakdown || {}, modalBreakdown);
         }
 
         await scrollAndCollectActiveModalTab(dialogEl, reactorsMap, postIndexLabel, '');
+
+        // Re-read tab labels if they arrived late during scrolling.
+        if (dialogEl.isConnected) {
+          modalBreakdown = extractModalReactionTabBreakdown(dialogEl);
+          if (reactionsSummary && Object.keys(modalBreakdown).length > 0) {
+            reactionsSummary.breakdown = Object.assign({}, reactionsSummary.breakdown || {}, modalBreakdown);
+          }
+        }
 
         // Per requirement: never click individual reaction-emoji tabs. The complete
         // per-type counts come from the tab labels read above, and all reactors are
@@ -5191,6 +5691,7 @@
             mergeReactorEntry(reactorsMap, r);
           }
         }
+        backfillReactionSummaryTotals(reactionsSummary, reactorsMap);
       } finally {
         await closeDialogSafely(dialogEl);
         await cancellableSleep(Math.min(250, Math.max(20, CONFIG.actionDelayMs)));
@@ -5660,6 +6161,1756 @@
     };
   }
 
+  // ===========================================================================
+  // OSINT ANALYSIS LAYER (entities, actors, timeline, media, content, pivots)
+  // ===========================================================================
+  function escapeHtmlText(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function escapeXml(value) {
+    return escapeHtmlText(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+  }
+
+  function safeParseUrl(raw, base) {
+    if (!raw || typeof raw !== 'string') return null;
+    try {
+      return base ? new URL(raw, base) : new URL(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function getCanonicalFacebookHostKey(hostname) {
+    return String(hostname || '').toLowerCase().replace(/^(?:www|web|m|mbasic|business)\./, '');
+  }
+
+  function isFacebookHost(hostname) {
+    const h = getCanonicalFacebookHostKey(hostname);
+    return h === 'facebook.com' || h === 'fb.com' || h === 'fb.watch';
+  }
+
+  function isPlatformInfraHost(hostname) {
+    const h = String(hostname || '').toLowerCase();
+    return (
+      isFacebookHost(h) ||
+      h === 'facebook.com' ||
+      h.endsWith('.facebook.com') ||
+      h === 'fbcdn.net' ||
+      h.endsWith('.fbcdn.net') ||
+      h === 'fbsbx.com' ||
+      h.endsWith('.fbsbx.com') ||
+      h === 'facebook.net' ||
+      h.endsWith('.facebook.net') ||
+      h === 'messenger.com' ||
+      h.endsWith('.messenger.com')
+    );
+  }
+
+  function unwrapExternalRedirectUrl(rawUrl) {
+    const parsed = safeParseUrl(rawUrl);
+    if (!parsed) return '';
+    const host = getCanonicalFacebookHostKey(parsed.hostname);
+    if (host === 'facebook.com' && /^\/l\.php$|\/l\.php$/i.test(parsed.pathname)) {
+      const target = parsed.searchParams.get('u');
+      if (target) {
+        const tp = safeParseUrl(target);
+        if (tp) return tp.toString();
+      }
+    }
+    if (host === 'l.facebook.com' || host === 'lm.facebook.com') {
+      const target = parsed.searchParams.get('u');
+      if (target) {
+        const tp = safeParseUrl(target);
+        if (tp) return tp.toString();
+      }
+    }
+    return parsed.toString();
+  }
+
+  function extractUrlsFromText(text) {
+    if (!text || typeof text !== 'string') return [];
+    const found = [];
+    const seen = new Set();
+    const re = /(?:https?:\/\/|www\.)[^\s<>"'`{}|\\^\u0000-\u001F]+/gi;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      let raw = m[0].replace(/[.,;:!?)\]]+$/g, '');
+      if (!raw) continue;
+      if (/^www\./i.test(raw)) raw = `https://${raw}`;
+      const unwrapped = unwrapExternalRedirectUrl(raw) || raw;
+      if (!seen.has(unwrapped)) {
+        seen.add(unwrapped);
+        found.push(unwrapped);
+      }
+    }
+    return found;
+  }
+
+  function parseFacebookProfileReference(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return null;
+    const unwrapped = unwrapExternalRedirectUrl(rawUrl) || rawUrl;
+    const parsed = safeParseUrl(unwrapped, 'https://www.facebook.com');
+    if (!parsed || !isFacebookHost(parsed.hostname)) return null;
+    const pathname = parsed.pathname || '/';
+
+    if (/^\/profile\.php$/i.test(pathname)) {
+      const id = String(parsed.searchParams.get('id') || '').trim();
+      if (/^\d+$/.test(id)) {
+        return {
+          key: `https://www.facebook.com/profile.php?id=${id}`,
+          url: `https://www.facebook.com/profile.php?id=${id}`,
+          profileId: id,
+          kind: 'numeric_id',
+        };
+      }
+      return null;
+    }
+
+    const peopleMatch = pathname.match(/^\/people\/([^/]+)\/(\d{5,})\/?$/i);
+    if (peopleMatch) {
+      return {
+        key: `https://www.facebook.com/people/${peopleMatch[1]}/${peopleMatch[2]}/`,
+        url: `https://www.facebook.com/people/${peopleMatch[1]}/${peopleMatch[2]}/`,
+        profileId: peopleMatch[2],
+        kind: 'people_path',
+      };
+    }
+
+    const segment = pathname.replace(/^\/+|\/+$/g, '');
+    if (!segment || segment.includes('/')) return null;
+    const reserved = new Set([
+      'about', 'ads', 'bookmarks', 'business', 'campaign', 'careers', 'checkpoint', 'comments',
+      'community', 'directory', 'events', 'explore', 'feed', 'friends', 'fundraisers', 'gaming',
+      'groups', 'hashtag', 'help', 'home.php', 'horizon', 'jobs', 'login', 'login.php', 'marketplace',
+      'memories', 'messages', 'messenger', 'music', 'notifications', 'offers', 'pages', 'permalink.php',
+      'photo', 'photo.php', 'photos', 'places', 'policies', 'posts', 'privacy', 'reel', 'reels',
+      'reviews', 'save', 'saved', 'search', 'settings', 'share', 'sharer', 'share.php', 'stories',
+      'story.php', 'support', 'terms', 'video', 'videos', 'watch', 'weather',
+    ]);
+    if (reserved.has(segment.toLowerCase())) return null;
+    return {
+      key: `https://www.facebook.com/${segment}/`,
+      url: `https://www.facebook.com/${segment}/`,
+      profileId: segment,
+      kind: 'username',
+    };
+  }
+
+  function buildPivotLinks(kind, value, extra) {
+    const v = String(value == null ? '' : value).trim();
+    if (!v) return [];
+    const q = encodeURIComponent(v);
+    const out = [];
+    const add = (label, url) => {
+      if (url) out.push({ label, url });
+    };
+    if (kind === 'domain') {
+      const d = v.replace(/^www\./i, '');
+      add('Google site search', `https://www.google.com/search?q=${encodeURIComponent(`site:${d}`)}`);
+      add('Bing site search', `https://www.bing.com/search?q=${encodeURIComponent(`site:${d}`)}`);
+      add('Meta Ad Library mentions', `https://www.facebook.com/ads/library/?active_status=all&ad_type=all&country=ALL&q=${encodeURIComponent(d)}`);
+      add('Wayback history', `https://web.archive.org/web/*/${encodeURIComponent(d)}/*`);
+      add('urlscan.io', `https://urlscan.io/domain/${encodeURIComponent(d)}`);
+      add('Certificate transparency', `https://crt.sh/?q=${encodeURIComponent(`%.${d}`)}`);
+      add('WHOIS lookup', `https://www.whois.com/whois/${encodeURIComponent(d)}`);
+    } else if (kind === 'facebook_profile') {
+      add('Open Facebook profile', v);
+      add('Google profile search', `https://www.google.com/search?q=${encodeURIComponent(v)}`);
+      add('Bing profile search', `https://www.bing.com/search?q=${encodeURIComponent(v)}`);
+      if (extra && extra.name) {
+        add('Search name', `https://www.google.com/search?q=${encodeURIComponent(`"${extra.name}"`)}`);
+      }
+    } else if (kind === 'email') {
+      add('Google email search', `https://www.google.com/search?q=${encodeURIComponent(`"${v}"`)}`);
+      add('Bing email search', `https://www.bing.com/search?q=${encodeURIComponent(`"${v}"`)}`);
+      add('Have I Been Pwned', `https://haveibeenpwned.com/Account/${encodeURIComponent(v)}`);
+    } else if (kind === 'phone') {
+      const digits = v.replace(/\D/g, '');
+      add('Google phone search', `https://www.google.com/search?q=${encodeURIComponent(`"${v}"`)}`);
+      add('Bing phone search', `https://www.bing.com/search?q=${encodeURIComponent(`"${v}"`)}`);
+      if (digits.length >= 7) add('WhatsApp lookup', `https://wa.me/${digits}`);
+    } else if (kind === 'handle') {
+      add('Google handle search', `https://www.google.com/search?q=${encodeURIComponent(`"${v}"`)}`);
+      add('Bing handle search', `https://www.bing.com/search?q=${encodeURIComponent(`"${v}"`)}`);
+    } else if (kind === 'hashtag') {
+      const tag = v.replace(/^#/, '');
+      add('Facebook hashtag', `https://www.facebook.com/hashtag/${encodeURIComponent(tag)}`);
+      add('Google hashtag search', `https://www.google.com/search?q=${encodeURIComponent(`#${tag}`)}`);
+      add('Bing hashtag search', `https://www.bing.com/search?q=${encodeURIComponent(`#${tag}`)}`);
+    } else if (kind === 'media_url') {
+      add('Google Lens', `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(v)}`);
+      add('Google reverse image', `https://www.google.com/searchbyimage?image_url=${encodeURIComponent(v)}`);
+      add('Bing visual search', `https://www.bing.com/images/search?view=detailv2&iss=sbi&form=SBIIDP&sbisrc=UrlPaste&q=imgurl:${encodeURIComponent(v)}`);
+      add('Yandex reverse image', `https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(v)}`);
+      add('TinEye', `https://tineye.com/search?url=${encodeURIComponent(v)}`);
+    } else if (kind === 'page') {
+      add('Meta Ad Library', `https://www.facebook.com/ads/library/?active_status=all&ad_type=all&country=ALL&view_all_page_id=${encodeURIComponent(extra && extra.pageId || v)}`);
+      add('Google page search', `https://www.google.com/search?q=${encodeURIComponent(extra && extra.name || v)}`);
+      add('Wayback history', `https://web.archive.org/web/*/${encodeURIComponent(v)}*`);
+    }
+    return out;
+  }
+
+  function createMentionRecord() {
+    return {
+      count: 0,
+      names: new Set(),
+      platforms: new Set(),
+      contexts: new Set(),
+      postIndices: new Set(),
+      occurrences: [],
+      sampleUrls: new Set(),
+      firstSeenPostIndex: null,
+      lastSeenPostIndex: null,
+    };
+  }
+
+  function addMentionOccurrence(rec, info) {
+    if (!rec || !info) return;
+    rec.count += 1;
+    if (info.name) rec.names.add(info.name);
+    if (info.platform) rec.platforms.add(info.platform);
+    if (info.context) rec.contexts.add(info.context);
+    if (info.url) rec.sampleUrls.add(info.url);
+    if (typeof info.postIndex === 'number' && info.postIndex > 0) {
+      rec.postIndices.add(info.postIndex);
+      if (rec.firstSeenPostIndex == null || info.postIndex < rec.firstSeenPostIndex) rec.firstSeenPostIndex = info.postIndex;
+      if (rec.lastSeenPostIndex == null || info.postIndex > rec.lastSeenPostIndex) rec.lastSeenPostIndex = info.postIndex;
+    }
+    if (rec.occurrences.length < 40) {
+      rec.occurrences.push({
+        context: info.context || '',
+        postIndex: info.postIndex || null,
+        timestamp: info.timestamp || '',
+        url: info.url || '',
+        snippet: String(info.snippet || '').slice(0, 240),
+      });
+    }
+  }
+
+  function finalizeMentionRecord(id, rec, extra) {
+    const obj = Object.assign({
+      id,
+      count: rec.count,
+      postIndices: Array.from(rec.postIndices).sort((a, b) => a - b),
+      firstSeenPostIndex: rec.firstSeenPostIndex,
+      lastSeenPostIndex: rec.lastSeenPostIndex,
+      contexts: Array.from(rec.contexts),
+      occurrences: rec.occurrences,
+    }, extra || {});
+    if (rec.sampleUrls && rec.sampleUrls.size) obj.sampleUrls = Array.from(rec.sampleUrls).slice(0, 10);
+    return obj;
+  }
+
+  function extractOsintEntities(exportData) {
+    const pageInfo = exportData.pageInfo || {};
+    const posts = exportData.posts || [];
+    const profiles = new Map();
+    const domains = new Map();
+    const emails = new Map();
+    const phones = new Map();
+    const handles = new Map();
+    const hashtags = new Map();
+
+    const ensureMapRecord = (map, key, factory) => {
+      if (!map.has(key)) map.set(key, factory());
+      return map.get(key);
+    };
+
+    const noteProfile = (rawUrl, name, context, postIndex, timestamp, snippet) => {
+      const ref = parseFacebookProfileReference(rawUrl);
+      if (!ref) return false;
+      const rec = ensureMapRecord(profiles, ref.key, createMentionRecord);
+      if (name) rec.names.add(name);
+      addMentionOccurrence(rec, { name, context, postIndex, timestamp, url: ref.url, snippet });
+      return true;
+    };
+
+    const noteDomain = (rawUrl, context, postIndex, timestamp, snippet) => {
+      const unwrapped = unwrapExternalRedirectUrl(rawUrl);
+      const parsed = safeParseUrl(unwrapped);
+      if (!parsed || !/^https?:$/i.test(parsed.protocol)) return;
+      if (isPlatformInfraHost(parsed.hostname)) return;
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      if (!host || !/\./.test(host)) return;
+      const rec = ensureMapRecord(domains, host, createMentionRecord);
+      addMentionOccurrence(rec, { context, postIndex, timestamp, url: parsed.toString(), snippet });
+    };
+
+    const noteEmail = (value, context, postIndex, timestamp, snippet) => {
+      const key = String(value || '').toLowerCase();
+      if (!key) return;
+      const rec = ensureMapRecord(emails, key, createMentionRecord);
+      addMentionOccurrence(rec, { context, postIndex, timestamp, snippet });
+    };
+
+    const notePhone = (value, context, postIndex, timestamp, snippet) => {
+      const digits = String(value || '').replace(/\D/g, '');
+      if (digits.length < 7 || digits.length > 15) return;
+      const rec = ensureMapRecord(phones, digits, () => {
+        const base = createMentionRecord();
+        base.display = String(value).replace(/\s+/g, ' ').trim();
+        return base;
+      });
+      addMentionOccurrence(rec, { context, postIndex, timestamp, snippet });
+    };
+
+    const noteHandle = (platform, value, context, postIndex, timestamp, snippet) => {
+      const clean = String(value || '').replace(/^@/, '').trim();
+      if (!clean) return;
+      const key = `${platform}:${clean.toLowerCase()}`;
+      const rec = ensureMapRecord(handles, key, () => {
+        const base = createMentionRecord();
+        base.platform = platform;
+        base.handle = clean;
+        base.display = `@${clean}`;
+        return base;
+      });
+      addMentionOccurrence(rec, { platform, name: `@${clean}`, context, postIndex, timestamp, snippet });
+    };
+
+    const noteHashtag = (tag, context, postIndex, timestamp, snippet) => {
+      const clean = String(tag || '').replace(/^#/, '').trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      const rec = ensureMapRecord(hashtags, key, () => {
+        const base = createMentionRecord();
+        base.tag = clean;
+        return base;
+      });
+      addMentionOccurrence(rec, { name: `#${clean}`, context, postIndex, timestamp, snippet });
+    };
+
+    const inspectText = (text, context, postIndex, timestamp) => {
+      if (!text || typeof text !== 'string') return;
+      const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 240);
+      for (const url of extractUrlsFromText(text)) {
+        const profile = parseFacebookProfileReference(url);
+        if (profile) {
+          noteProfile(url, '', context, postIndex, timestamp, snippet);
+        } else {
+          noteDomain(url, context, postIndex, timestamp, snippet);
+          const parsed = safeParseUrl(url);
+          if (parsed) noteSocialHandleFromUrl(parsed, context, postIndex, timestamp, snippet);
+        }
+      }
+      for (const m of text.matchAll(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi)) {
+        noteEmail(m[0], context, postIndex, timestamp, snippet);
+      }
+      for (const m of text.matchAll(/(?:phone|tel|telephone|call|whatsapp|mobile|hotline|contact|cell|fax)\s*[:#\-]?\s*(\+?\d[\d\s().\-]{6,18}\d)/gi)) {
+        notePhone(m[1], context, postIndex, timestamp, snippet);
+      }
+      for (const m of text.matchAll(/(?:^|[^\w])(\+\d[\d\s().\-]{7,16}\d)/g)) {
+        notePhone(m[1], context, postIndex, timestamp, snippet);
+      }
+      for (const m of text.matchAll(/(?:^|[^\w.+-])@([A-Za-z0-9_.]{2,32})\b/g)) {
+        noteHandle('mention', m[1].replace(/\.+$/, ''), context, postIndex, timestamp, snippet);
+      }
+      for (const m of text.matchAll(/(?:^|[^\p{L}\p{N}_])#([\p{L}\p{N}_]{2,60})/gu)) {
+        noteHashtag(m[1], context, postIndex, timestamp, snippet);
+      }
+    };
+
+    const noteSocialHandleFromUrl = (parsed, context, postIndex, timestamp, snippet) => {
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      const segs = parsed.pathname.split('/').filter(Boolean);
+      if (!segs.length) return;
+      if (host === 't.me' || host === 'telegram.me') {
+        noteHandle('telegram', segs[0], context, postIndex, timestamp, snippet);
+      } else if (host === 'wa.me' || host === 'api.whatsapp.com') {
+        noteHandle('whatsapp', segs[0], context, postIndex, timestamp, snippet);
+      } else if (host === 'twitter.com' || host === 'x.com') {
+        noteHandle('x', segs[0], context, postIndex, timestamp, snippet);
+      } else if (host === 'tiktok.com') {
+        const at = segs.find((s) => s.startsWith('@'));
+        if (at) noteHandle('tiktok', at, context, postIndex, timestamp, snippet);
+      } else if (host === 'youtube.com' || host === 'youtu.be') {
+        if (segs[0].startsWith('@')) noteHandle('youtube', segs[0], context, postIndex, timestamp, snippet);
+        else if ((segs[0] === 'c' || segs[0] === 'channel') && segs[1]) noteHandle('youtube', segs[1], context, postIndex, timestamp, snippet);
+      } else if (host === 'instagram.com') {
+        if (!['p', 'reel', 'reels', 'tv', 'stories', 'explore'].includes(segs[0].toLowerCase())) {
+          noteHandle('instagram', segs[0], context, postIndex, timestamp, snippet);
+        }
+      }
+    };
+
+    // Page-level text and about sections
+    inspectText(pageInfo.introText || '', 'page_intro', null, '');
+    for (const sec of pageInfo.aboutSections || []) {
+      inspectText(sec.text || '', `page_about:${sec.tab || ''}`, null, '');
+    }
+    inspectText(pageInfo.transparency?.rawTransparencyText || '', 'page_transparency', null, '');
+
+    // Page profile links in about sections
+    const aboutAllText = `${pageInfo.introText || ''}\n${(pageInfo.aboutSections || []).map((s) => s.text || '').join('\n')}`;
+    for (const url of extractUrlsFromText(aboutAllText)) {
+      noteProfile(url, '', 'page_about_link', null, '', '');
+    }
+
+    // Posts / comments / actors
+    for (const p of posts) {
+      const idx = p.index;
+      const ts = p.timestampIso || p.timestamp || '';
+      const snippetBase = (p.text || p.sharedPost?.text || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+
+      if (p.author?.url) noteProfile(p.author.url, p.author.name || '', 'post_author', idx, ts, snippetBase);
+      if (p.author?.name && !p.author?.url) {
+        // still preserve actor in network; entity list only has verifiable URLs
+      }
+
+      inspectText(p.text || '', 'post_text', idx, ts);
+      inspectText(p.sharedPost?.text || '', 'shared_post_text', idx, ts);
+      inspectText(p.allDisplayedText || '', 'post_displayed_text', idx, ts);
+      if (p.sharedPost?.url) {
+        const prof = parseFacebookProfileReference(p.sharedPost.url);
+        if (prof) noteProfile(p.sharedPost.url, p.sharedPost.author || '', 'shared_post_url', idx, ts, snippetBase);
+        else noteDomain(p.sharedPost.url, 'shared_post_url', idx, ts, snippetBase);
+      }
+      for (const link of p.links || []) {
+        const prof = parseFacebookProfileReference(link.url);
+        if (prof) noteProfile(link.url, link.text || '', 'post_link', idx, ts, snippetBase);
+        else {
+          noteDomain(link.url, 'post_link', idx, ts, link.text || snippetBase);
+          const parsed = safeParseUrl(link.url);
+          if (parsed) noteSocialHandleFromUrl(parsed, 'post_link', idx, ts, link.text || snippetBase);
+        }
+      }
+
+      for (const img of p.media?.images || []) {
+        if (img.url) noteDomain(img.url, 'post_media_url', idx, ts, img.alt || '');
+        if (img.photoPageUrl) {
+          const prof = parseFacebookProfileReference(img.photoPageUrl);
+          if (prof) noteProfile(img.photoPageUrl, '', 'post_photo_link', idx, ts, img.alt || '');
+        }
+      }
+      for (const video of p.media?.videos || []) {
+        if (video.url) noteDomain(video.url, 'post_video_url', idx, ts, '');
+        if (video.poster) noteDomain(video.poster, 'post_video_poster_url', idx, ts, '');
+      }
+
+      for (const r of p.reactors || []) {
+        if (r.profileUrl) noteProfile(r.profileUrl, r.name || '', 'reactor', idx, ts, `Reacted: ${r.reactionType || ''}`);
+        if (r.name) {
+          for (const m of String(r.name).matchAll(/(?:^|[^\w.+-])@([A-Za-z0-9_.]{2,32})\b/g)) {
+            noteHandle('mention', m[1].replace(/\.+$/, ''), 'reactor_name', idx, ts, r.name);
+          }
+        }
+      }
+
+      const walkComments = (list) => {
+        for (const c of list || []) {
+          const cTs = c.timestamp || ts;
+          const cSnippet = (c.text || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+          if (c.authorUrl) noteProfile(c.authorUrl, c.authorName || '', 'commenter', idx, cTs, cSnippet);
+          if (c.commentUrl) {
+            const prof = parseFacebookProfileReference(c.commentUrl);
+            if (prof && c.authorName) noteProfile(c.commentUrl, c.authorName, 'comment_url', idx, cTs, cSnippet);
+          }
+          inspectText(c.text || '', 'comment_text', idx, cTs);
+          for (const mediaUrl of c.mediaUrls || []) {
+            noteDomain(mediaUrl, 'comment_media_url', idx, cTs, cSnippet);
+          }
+          if (c.replies && c.replies.length) walkComments(c.replies);
+        }
+      };
+      walkComments(p.comments || []);
+    }
+
+    const profileList = Array.from(profiles.entries()).map(([key, rec]) => {
+      const ref = parseFacebookProfileReference(key) || { profileId: '', kind: '' };
+      const names = Array.from(rec.names).filter(Boolean);
+      return finalizeMentionRecord(`fb_profile_${stableHash(key)}`, rec, {
+        type: 'facebook_profile',
+        url: ref.url || key,
+        profileId: ref.profileId || '',
+        profileKind: ref.kind || '',
+        names,
+        displayName: names[0] || ref.profileId || key,
+        pivotLinks: buildPivotLinks('facebook_profile', ref.url || key, { name: names[0] || '' }),
+      });
+    }).sort((a, b) => b.count - a.count || a.displayName.localeCompare(b.displayName));
+
+    const domainList = Array.from(domains.entries()).map(([host, rec]) =>
+      finalizeMentionRecord(`domain_${stableHash(host)}`, rec, {
+        type: 'external_domain',
+        domain: host,
+        pivotLinks: buildPivotLinks('domain', host),
+      })
+    ).sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
+
+    const emailList = Array.from(emails.entries()).map(([email, rec]) =>
+      finalizeMentionRecord(`email_${stableHash(email)}`, rec, {
+        type: 'email',
+        email,
+        pivotLinks: buildPivotLinks('email', email),
+      })
+    ).sort((a, b) => b.count - a.count || a.email.localeCompare(b.email));
+
+    const phoneList = Array.from(phones.entries()).map(([digits, rec]) =>
+      finalizeMentionRecord(`phone_${stableHash(digits)}`, rec, {
+        type: 'phone',
+        number: rec.display || digits,
+        digits,
+        pivotLinks: buildPivotLinks('phone', rec.display || digits),
+      })
+    ).sort((a, b) => b.count - a.count || a.digits.localeCompare(b.digits));
+
+    const handleList = Array.from(handles.entries()).map(([key, rec]) =>
+      finalizeMentionRecord(`handle_${stableHash(key)}`, rec, {
+        type: 'social_handle',
+        platform: rec.platform || '',
+        handle: rec.handle || '',
+        display: rec.display || '',
+        pivotLinks: buildPivotLinks('handle', rec.display || rec.handle || ''),
+      })
+    ).sort((a, b) => b.count - a.count || a.display.localeCompare(b.display));
+
+    const hashtagList = Array.from(hashtags.entries()).map(([key, rec]) =>
+      finalizeMentionRecord(`hashtag_${stableHash(key)}`, rec, {
+        type: 'hashtag',
+        tag: rec.tag || key,
+        display: `#${rec.tag || key}`,
+        pivotLinks: buildPivotLinks('hashtag', rec.tag || key),
+      })
+    ).sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+
+    const pageId = pageInfo.pageId || '';
+    const pagePivots = buildPivotLinks('page', pageInfo.url || '', { pageId, name: pageInfo.name || '' });
+
+    return {
+      generatedAt: new Date().toISOString(),
+      methodologyNote: 'Entities are extracted only from data visible in the captured Facebook session. Counts include repeated mentions and actor links; always verify context in the occurrence snippets.',
+      pageEntity: {
+        name: pageInfo.name || '',
+        pageId,
+        url: pageInfo.url || '',
+        stats: pageInfo.stats || [],
+        pivotLinks: pagePivots,
+      },
+      facebookProfiles: profileList,
+      externalDomains: domainList,
+      emails: emailList,
+      phones: phoneList,
+      handles: handleList,
+      hashtags: hashtagList,
+      counts: {
+        facebookProfiles: profileList.length,
+        externalDomains: domainList.length,
+        emails: emailList.length,
+        phones: phoneList.length,
+        handles: handleList.length,
+        hashtags: hashtagList.length,
+      },
+    };
+  }
+
+  function collectOsintActorsAndNetwork(exportData) {
+    const posts = exportData.posts || [];
+    const actorMap = new Map();
+    const postActors = new Map();
+    const replyEdges = new Map();
+    const firstEngagersByPost = [];
+
+    const normalizeActorKey = (name, url) => {
+      const ref = parseFacebookProfileReference(url);
+      if (ref) return ref.url;
+      if (url) {
+        const parsed = safeParseUrl(url, 'https://www.facebook.com');
+        if (parsed && isFacebookHost(parsed.hostname)) {
+          return `https://www.facebook.com${parsed.pathname.replace(/\/+$/, '')}/`;
+        }
+      }
+      return `name:${String(name || 'Unknown').trim().toLowerCase()}`;
+    };
+
+    const ensureActor = (name, url) => {
+      const cleanName = String(name || '').trim();
+      const cleanUrl = url ? String(url).trim() : '';
+      const key = normalizeActorKey(cleanName, cleanUrl);
+      let actor = actorMap.get(key);
+      if (!actor) {
+        actor = {
+          key,
+          id: `actor_${stableHash(key)}`,
+          name: cleanName || 'Unknown',
+          profileUrl: parseFacebookProfileReference(cleanUrl)?.url || cleanUrl,
+          roles: new Set(),
+          reactionCount: 0,
+          commentCount: 0,
+          replyCount: 0,
+          reactionTypes: {},
+          postIndices: new Set(),
+          firstSeenPostIndex: null,
+          lastSeenPostIndex: null,
+          interactionOrder: 0,
+        };
+        actorMap.set(key, actor);
+      } else {
+        if ((!actor.name || actor.name === 'Unknown') && cleanName) actor.name = cleanName;
+        if (!actor.profileUrl && cleanUrl) actor.profileUrl = parseFacebookProfileReference(cleanUrl)?.url || cleanUrl;
+      }
+      return actor;
+    };
+
+    const touchPost = (actor, postIndex) => {
+      if (typeof postIndex !== 'number' || postIndex <= 0) return;
+      actor.postIndices.add(postIndex);
+      if (actor.firstSeenPostIndex == null || postIndex < actor.firstSeenPostIndex) actor.firstSeenPostIndex = postIndex;
+      if (actor.lastSeenPostIndex == null || postIndex > actor.lastSeenPostIndex) actor.lastSeenPostIndex = postIndex;
+      if (!postActors.has(postIndex)) postActors.set(postIndex, new Set());
+      postActors.get(postIndex).add(actor.id);
+    };
+
+    const addReplyEdge = (sourceId, targetId, postIndex) => {
+      if (!sourceId || !targetId || sourceId === targetId) return;
+      const key = `${sourceId}|${targetId}`;
+      let edge = replyEdges.get(key);
+      if (!edge) {
+        edge = { source: sourceId, target: targetId, type: 'replied_to', weight: 0, postIndices: new Set() };
+        replyEdges.set(key, edge);
+      }
+      edge.weight += 1;
+      if (postIndex) edge.postIndices.add(postIndex);
+    };
+
+    for (const p of posts) {
+      const idx = p.index;
+      const firstReactors = [];
+      const firstCommenters = [];
+
+      for (const r of p.reactors || []) {
+        const actor = ensureActor(r.name, r.profileUrl);
+        actor.roles.add('reactor');
+        actor.reactionCount += 1;
+        if (r.reactionType) {
+          actor.reactionTypes[r.reactionType] = (actor.reactionTypes[r.reactionType] || 0) + 1;
+        }
+        touchPost(actor, idx);
+        if (firstReactors.length < 5 && actor.name) {
+          firstReactors.push({ id: actor.id, name: actor.name, profileUrl: actor.profileUrl || '', reactionType: r.reactionType || '' });
+        }
+      }
+
+      const walkComments = (list, parentActor, depth) => {
+        for (const c of list || []) {
+          const actor = ensureActor(c.authorName, c.authorUrl);
+          actor.roles.add(depth > 0 ? 'replier' : 'commenter');
+          actor.commentCount += 1;
+          if (depth > 0) actor.replyCount += 1;
+          touchPost(actor, idx);
+          if (depth > 0 && parentActor) addReplyEdge(parentActor.id, actor.id, idx);
+          if (firstCommenters.length < 5 && actor.name && depth === 0) {
+            firstCommenters.push({ id: actor.id, name: actor.name, profileUrl: actor.profileUrl || '' });
+          }
+          if (c.replies && c.replies.length) walkComments(c.replies, actor, depth + 1);
+        }
+      };
+      walkComments(p.comments || [], null, 0);
+
+      if (firstReactors.length || firstCommenters.length) {
+        firstEngagersByPost.push({
+          postIndex: idx,
+          permalink: p.permalink || '',
+          timestamp: p.timestampIso || p.timestamp || '',
+          firstReactors,
+          firstCommenters,
+          note: 'Order reflects DOM/modal capture order, not guaranteed chronological order.',
+        });
+      }
+    }
+
+    const actors = Array.from(actorMap.values());
+    for (const a of actors) {
+      a.engagementScore =
+        a.reactionCount +
+        a.commentCount * 2 +
+        a.replyCount * 2 +
+        a.postIndices.size * 3;
+    }
+    actors.sort((a, b) => b.engagementScore - a.engagementScore || b.commentCount - a.commentCount || a.name.localeCompare(b.name));
+
+    const serializeActor = (a, withPivot) => {
+      const out = {
+        id: a.id,
+        name: a.name,
+        profileUrl: a.profileUrl || '',
+        roles: Array.from(a.roles),
+        reactionCount: a.reactionCount,
+        commentCount: a.commentCount,
+        replyCount: a.replyCount,
+        reactionTypes: a.reactionTypes,
+        postCount: a.postIndices.size,
+        postIndices: Array.from(a.postIndices).sort((x, y) => x - y),
+        firstSeenPostIndex: a.firstSeenPostIndex,
+        lastSeenPostIndex: a.lastSeenPostIndex,
+        engagementScore: a.engagementScore,
+      };
+      if (withPivot && a.profileUrl) {
+        out.pivotLinks = buildPivotLinks('facebook_profile', a.profileUrl, { name: a.name });
+      }
+      return out;
+    };
+
+    const topReactors = actors
+      .filter((a) => a.reactionCount > 0)
+      .sort((a, b) => b.reactionCount - a.reactionCount || b.engagementScore - a.engagementScore)
+      .slice(0, 25)
+      .map((a) => serializeActor(a, false));
+    const topCommenters = actors
+      .filter((a) => a.commentCount > 0)
+      .sort((a, b) => b.commentCount - a.commentCount || b.replyCount - a.replyCount || b.engagementScore - a.engagementScore)
+      .slice(0, 25)
+      .map((a) => serializeActor(a, false));
+
+    // Co-engagement is computed only for repeat/multi-post actors to avoid quadratic blow-up on huge reaction lists.
+    const maxGraphNodes = Math.max(10, Number(CONFIG.maxGraphNodes) || 150);
+    const maxGraphEdges = Math.max(20, Number(CONFIG.maxGraphEdges) || 500);
+    const eligibleActors = actors
+      .filter((a) => a.postIndices.size >= 2 || a.engagementScore >= 8)
+      .slice(0, maxGraphNodes);
+    const eligibleIds = new Set(eligibleActors.map((a) => a.id));
+
+    const coEdgeMap = new Map();
+    for (const [postIndex, actorIds] of postActors.entries()) {
+      const ids = Array.from(actorIds).filter((id) => eligibleIds.has(id)).sort();
+      if (ids.length < 2 || ids.length > 90) continue;
+      for (let i = 0; i < ids.length; i++) {
+        for (let j = i + 1; j < ids.length; j++) {
+          const key = `${ids[i]}|${ids[j]}`;
+          let edge = coEdgeMap.get(key);
+          if (!edge) {
+            edge = { source: ids[i], target: ids[j], type: 'co_engagement', weight: 0, postIndices: new Set() };
+            coEdgeMap.set(key, edge);
+          }
+          edge.weight += 1;
+          edge.postIndices.add(postIndex);
+        }
+      }
+    }
+
+    const serializeEdge = (e) => ({
+      source: e.source,
+      target: e.target,
+      type: e.type,
+      weight: e.weight,
+      postIndices: Array.from(e.postIndices || []).sort((a, b) => a - b),
+    });
+
+    const coEdges = Array.from(coEdgeMap.values())
+      .sort((a, b) => b.weight - a.weight || b.postIndices.size - a.postIndices.size)
+      .slice(0, maxGraphEdges)
+      .map(serializeEdge);
+    const replyEdgeList = Array.from(replyEdges.values())
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, maxGraphEdges)
+      .map(serializeEdge);
+
+    const actorById = new Map(actors.map((a) => [a.id, a]));
+    const nodeIds = new Set();
+    for (const a of eligibleActors) nodeIds.add(a.id);
+    for (const e of coEdges.concat(replyEdgeList)) {
+      nodeIds.add(e.source);
+      nodeIds.add(e.target);
+    }
+    const networkNodes = Array.from(nodeIds)
+      .map((id) => actorById.get(id))
+      .filter(Boolean)
+      .slice(0, maxGraphNodes + 1)
+      .map((a) => ({
+        id: a.id,
+        label: a.name || 'Unknown',
+        type: 'actor',
+        roles: Array.from(a.roles),
+        profileUrl: a.profileUrl || '',
+        reactionCount: a.reactionCount,
+        commentCount: a.commentCount,
+        postCount: a.postIndices.size,
+        engagementScore: a.engagementScore,
+      }));
+    const nodeIdSet = new Set(networkNodes.map((n) => n.id));
+    const validEdges = coEdges.concat(replyEdgeList).filter((e) => nodeIdSet.has(e.source) && nodeIdSet.has(e.target));
+
+    const clusterEdges = validEdges.filter((e) => e.type === 'co_engagement' && e.weight >= 2);
+    const clusterSource = clusterEdges.length ? clusterEdges : validEdges.filter((e) => e.type === 'co_engagement');
+    const adj = new Map();
+    for (const e of clusterSource) {
+      if (!adj.has(e.source)) adj.set(e.source, new Set());
+      if (!adj.has(e.target)) adj.set(e.target, new Set());
+      adj.get(e.source).add(e.target);
+      adj.get(e.target).add(e.source);
+    }
+    const visited = new Set();
+    const clusters = [];
+    for (const start of adj.keys()) {
+      if (visited.has(start)) continue;
+      const stack = [start];
+      const members = [];
+      visited.add(start);
+      while (stack.length) {
+        const cur = stack.pop();
+        members.push(cur);
+        for (const nxt of adj.get(cur) || []) {
+          if (!visited.has(nxt)) {
+            visited.add(nxt);
+            stack.push(nxt);
+          }
+        }
+      }
+      if (members.length >= 2) {
+        clusters.push({
+          id: `cluster_${stableHash(members.slice().sort().join('|'))}`,
+          size: members.length,
+          actorIds: members.slice().sort(),
+          names: members.map((id) => actorById.get(id)?.name || id).sort(),
+        });
+      }
+    }
+    clusters.sort((a, b) => b.size - a.size || a.names[0].localeCompare(b.names[0]));
+
+    const actorDirectory = actors
+      .slice(0, Math.max(50, Number(CONFIG.maxActorDirectory) || 1500))
+      .map((a) => serializeActor(a, false));
+
+    return {
+      summary: {
+        totalActors: actors.length,
+        reactors: actors.filter((a) => a.reactionCount > 0).length,
+        commenters: actors.filter((a) => a.commentCount > 0).length,
+        replyAuthors: actors.filter((a) => a.replyCount > 0).length,
+        repeatReactors: actors.filter((a) => a.reactionCount >= 2).length,
+        repeatCommenters: actors.filter((a) => a.commentCount >= 2).length,
+        multiPostActors: actors.filter((a) => a.postIndices.size >= 2).length,
+        networkNodes: networkNodes.length,
+        networkEdges: validEdges.length,
+      },
+      topReactors,
+      topCommenters,
+      actors: actorDirectory,
+      firstEngagersByPost: firstEngagersByPost.slice(0, 150),
+      coEngagementClusters: clusters.slice(0, 20),
+      network: {
+        directed: false,
+        nodes: networkNodes,
+        edges: validEdges,
+        note: 'Co-engagement edges connect actors appearing on the same posts (repeat actors preferred). Replied-to edges come from nested comment/reply relationships. Edge counts are behavioral leads, not proof of coordination.',
+      },
+    };
+  }
+
+  function parsePostEpochSeconds(p) {
+    let u = Number(p && p.utime);
+    if (Number.isFinite(u) && u > 0) {
+      if (u > 1e14) u = Math.floor(u / 1e6);
+      else if (u > 1e12) u = Math.floor(u / 1000);
+      if (u > 1000000000 && u < 4000000000) return Math.floor(u);
+    }
+    if (p && p.timestampIso) {
+      const ms = Date.parse(p.timestampIso);
+      if (Number.isFinite(ms)) return Math.floor(ms / 1000);
+    }
+    if (p && p.timestamp) {
+      const ms = Date.parse(p.timestamp);
+      if (Number.isFinite(ms)) return Math.floor(ms / 1000);
+    }
+    return 0;
+  }
+
+  function getIsoWeekKey(epochSec) {
+    const d = new Date(epochSec * 1000);
+    const utc = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+    const day = utc.getUTCDay() || 7;
+    utc.setUTCDate(utc.getUTCDate() + 4 - day);
+    const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
+    const week = Math.ceil(((utc - yearStart) / 86400000 + 1) / 7);
+    return `${utc.getUTCFullYear()}-W${String(week).padStart(2, '0')}`;
+  }
+
+  function collectOsintTimeline(exportData) {
+    const posts = exportData.posts || [];
+    const timed = [];
+    for (const p of posts) {
+      const epoch = parsePostEpochSeconds(p);
+      if (epoch > 0) {
+        timed.push({
+          postIndex: p.index,
+          epoch,
+          iso: new Date(epoch * 1000).toISOString(),
+          timestamp: p.timestamp || p.timestampIso || '',
+          permalink: p.permalink || '',
+        });
+      }
+    }
+    timed.sort((a, b) => a.epoch - b.epoch);
+
+    const byDay = {};
+    const byWeek = {};
+    const byMonth = {};
+    const byYear = {};
+    const hourDistribution = new Array(24).fill(0);
+    const weekdayDistribution = new Array(7).fill(0);
+    for (const t of timed) {
+      const d = new Date(t.epoch * 1000);
+      const day = d.toISOString().slice(0, 10);
+      const month = day.slice(0, 7);
+      const year = day.slice(0, 4);
+      const week = getIsoWeekKey(t.epoch);
+      byDay[day] = (byDay[day] || 0) + 1;
+      byWeek[week] = (byWeek[week] || 0) + 1;
+      byMonth[month] = (byMonth[month] || 0) + 1;
+      byYear[year] = (byYear[year] || 0) + 1;
+      hourDistribution[d.getUTCHours()] += 1;
+      weekdayDistribution[d.getUTCDay()] += 1;
+    }
+
+    const sortedObject = (obj) => {
+      const out = {};
+      for (const key of Object.keys(obj).sort()) out[key] = obj[key];
+      return out;
+    };
+
+    const gaps = [];
+    for (let i = 1; i < timed.length; i++) {
+      const gapHours = (timed[i].epoch - timed[i - 1].epoch) / 3600;
+      gaps.push({
+        fromPostIndex: timed[i - 1].postIndex,
+        toPostIndex: timed[i].postIndex,
+        from: timed[i - 1].iso,
+        to: timed[i].iso,
+        gapHours: Math.round(gapHours * 100) / 100,
+        gapDays: Math.round((gapHours / 24) * 100) / 100,
+      });
+    }
+    const largestGaps = gaps.slice().sort((a, b) => b.gapHours - a.gapHours).slice(0, 15);
+
+    const bursts = [];
+    let i = 0;
+    while (i < timed.length) {
+      let j = i;
+      while (j + 1 < timed.length && timed[j + 1].epoch - timed[i].epoch <= 3600) j++;
+      if (j - i + 1 >= 3) {
+        bursts.push({
+          start: timed[i].iso,
+          end: timed[j].iso,
+          postCount: j - i + 1,
+          postIndices: timed.slice(i, j + 1).map((t) => t.postIndex),
+          windowMinutes: Math.round(((timed[j].epoch - timed[i].epoch) / 60) * 100) / 100,
+        });
+        i = j + 1;
+      } else {
+        i++;
+      }
+    }
+
+    const activeDays = Object.keys(byDay).length;
+    const spanDays = timed.length > 1 ? (timed[timed.length - 1].epoch - timed[0].epoch) / 86400 : 0;
+    const transparency = exportData?.pageInfo?.transparency || {};
+
+    return {
+      methodologyNote: 'All timeline values use timestamps parsed from captured posts (UTC buckets). Relative labels such as "2h" without an absolute timestamp are excluded from numeric timeline statistics.',
+      totalTimestampedPosts: timed.length,
+      totalUntimestampedPosts: Math.max(0, posts.length - timed.length),
+      range: timed.length
+        ? {
+            first: timed[0].iso,
+            last: timed[timed.length - 1].iso,
+            spanDays: Math.round(spanDays * 100) / 100,
+            activeDays,
+            averagePostsPerActiveDay: activeDays ? Math.round((timed.length / activeDays) * 100) / 100 : 0,
+            averagePostsPerSpanDay: spanDays > 0 ? Math.round((timed.length / (spanDays + 1)) * 100) / 100 : timed.length,
+          }
+        : null,
+      frequencyByDay: sortedObject(byDay),
+      frequencyByWeek: sortedObject(byWeek),
+      frequencyByMonth: sortedObject(byMonth),
+      frequencyByYear: sortedObject(byYear),
+      postingHourDistributionUtc: hourDistribution,
+      weekdayDistributionUtc: {
+        sunday: weekdayDistribution[0],
+        monday: weekdayDistribution[1],
+        tuesday: weekdayDistribution[2],
+        wednesday: weekdayDistribution[3],
+        thursday: weekdayDistribution[4],
+        friday: weekdayDistribution[5],
+        saturday: weekdayDistribution[6],
+      },
+      largestGaps,
+      publishingBursts: bursts.slice(0, 50),
+      pageHistory: {
+        creationDate: transparency.creationDate || '',
+        nameChanges: transparency.nameChanges || [],
+        adminLocations: transparency.adminLocations || [],
+        managedBy: transparency.managedBy || [],
+        adLibraryInfo: transparency.adLibraryInfo || [],
+        historyItems: transparency.historyItems || [],
+      },
+    };
+  }
+
+  function getCanonicalMediaUrl(rawUrl) {
+    let raw = String(rawUrl || '').trim();
+    if (!raw) return '';
+    const parsed = safeParseUrl(raw, 'https://www.facebook.com');
+    if (!parsed) return raw;
+    if (/\/safe_image\.php$/i.test(parsed.pathname)) {
+      const inner = parsed.searchParams.get('url');
+      if (inner) {
+        const innerUrl = safeParseUrl(inner);
+        if (innerUrl) return innerUrl.toString();
+      }
+    }
+    return unwrapExternalRedirectUrl(parsed.toString()) || parsed.toString();
+  }
+
+  function getMediaAssetIdentity(rawUrl) {
+    const url = getCanonicalMediaUrl(rawUrl);
+    if (!url) return { key: '', url: '' };
+    const mediaId = extractMediaIdFromUrl(url);
+    if (mediaId) return { key: `id:${mediaId}`, url, mediaId };
+    const parsed = safeParseUrl(url);
+    if (!parsed) return { key: `raw:${stableHash(url)}`, url, mediaId: '' };
+    return {
+      key: `url:${parsed.hostname.toLowerCase()}${parsed.pathname}`,
+      url,
+      mediaId: '',
+    };
+  }
+
+  function collectOsintMedia(exportData) {
+    const posts = exportData.posts || [];
+    const assets = new Map();
+    let totalOccurrences = 0;
+
+    const addAsset = (rawUrl, kind, postIndex, context, extra) => {
+      const identity = getMediaAssetIdentity(rawUrl);
+      if (!identity.key || !identity.url) return;
+      if (/^data:/i.test(identity.url)) return;
+      let rec = assets.get(identity.key);
+      if (!rec) {
+        rec = {
+          key: identity.key,
+          url: identity.url,
+          mediaId: identity.mediaId || '',
+          kinds: new Set(),
+          urls: new Set(),
+          postIndices: new Set(),
+          contexts: new Set(),
+          occurrenceCount: 0,
+          occurrences: [],
+          alt: '',
+          width: null,
+          height: null,
+          firstSeenPostIndex: null,
+          lastSeenPostIndex: null,
+        };
+        assets.set(identity.key, rec);
+      }
+      totalOccurrences += 1;
+      rec.occurrenceCount += 1;
+      rec.kinds.add(kind);
+      rec.urls.add(identity.url);
+      if (context) rec.contexts.add(context);
+      if (extra && extra.alt && !rec.alt) rec.alt = extra.alt;
+      if (extra && extra.width && !rec.width) rec.width = extra.width;
+      if (extra && extra.height && !rec.height) rec.height = extra.height;
+      if (typeof postIndex === 'number' && postIndex > 0) {
+        rec.postIndices.add(postIndex);
+        if (rec.firstSeenPostIndex == null || postIndex < rec.firstSeenPostIndex) rec.firstSeenPostIndex = postIndex;
+        if (rec.lastSeenPostIndex == null || postIndex > rec.lastSeenPostIndex) rec.lastSeenPostIndex = postIndex;
+      }
+      if (rec.occurrences.length < 30) {
+        rec.occurrences.push({
+          postIndex: postIndex || null,
+          context: context || '',
+          kind,
+          url: identity.url,
+        });
+      }
+    };
+
+    for (const p of posts) {
+      for (const img of p.media?.images || []) {
+        addAsset(img.url || '', 'image', p.index, 'post_image', { alt: img.alt || '', width: img.width, height: img.height });
+      }
+      for (const video of p.media?.videos || []) {
+        if (video.url) addAsset(video.url, 'video', p.index, 'post_video', {});
+        if (video.poster) addAsset(video.poster, 'video_poster', p.index, 'post_video_poster', {});
+      }
+      const walkCommentMedia = (list) => {
+        for (const c of list || []) {
+          for (const mUrl of c.mediaUrls || []) {
+            addAsset(mUrl, 'comment_image', p.index, 'comment_image', {});
+          }
+          if (c.replies && c.replies.length) walkCommentMedia(c.replies);
+        }
+      };
+      walkCommentMedia(p.comments || []);
+    }
+
+    const list = Array.from(assets.values()).map((rec) => {
+      const kinds = Array.from(rec.kinds);
+      const isVisual = kinds.some((k) => ['image', 'video_poster', 'comment_image'].includes(k));
+      const out = {
+        id: `media_${stableHash(rec.key)}`,
+        key: rec.key,
+        mediaId: rec.mediaId || '',
+        url: rec.url,
+        urls: Array.from(rec.urls).slice(0, 8),
+        kinds,
+        postIndices: Array.from(rec.postIndices).sort((a, b) => a - b),
+        postCount: rec.postIndices.size,
+        occurrenceCount: rec.occurrenceCount,
+        contexts: Array.from(rec.contexts),
+        occurrences: rec.occurrences,
+        alt: rec.alt || '',
+        width: rec.width || null,
+        height: rec.height || null,
+        firstSeenPostIndex: rec.firstSeenPostIndex,
+        lastSeenPostIndex: rec.lastSeenPostIndex,
+      };
+      if (isVisual) out.pivotLinks = buildPivotLinks('media_url', rec.url);
+      if (rec.mediaId) out.facebookMediaUrl = /^\d+$/.test(rec.mediaId) ? `https://www.facebook.com/${rec.mediaId}` : '';
+      return out;
+    }).sort((a, b) => b.occurrenceCount - a.occurrenceCount || b.postCount - a.postCount);
+
+    const reused = list
+      .filter((a) => a.postCount > 1 || a.occurrenceCount > 1)
+      .sort((a, b) => b.postCount - a.postCount || b.occurrenceCount - a.occurrenceCount)
+      .slice(0, 150);
+    const byKind = {};
+    for (const a of list) {
+      for (const k of a.kinds) byKind[k] = (byKind[k] || 0) + 1;
+    }
+
+    return {
+      methodologyNote: 'Media assets are grouped by Facebook media ID when available, otherwise by hostname+pathname (query signatures ignored). Reused assets are candidates for visual verification, not proof of manipulation.',
+      totalOccurrences,
+      uniqueAssets: list.length,
+      reusedAssetCount: list.filter((a) => a.postCount > 1 || a.occurrenceCount > 1).length,
+      byKind,
+      reusedAssets: reused,
+      assets: list,
+    };
+  }
+
+  const OSINT_STOPWORDS = new Set(
+    (
+      'the a an and or but if then than so because as of to in on at by for with from into over under again further once here there when where why how all any both each few more most other some such no nor not only own same too very can will just should now is are was were be been being have has had having do does did doing would could ought i me my myself we our ours ourselves you your yours yourself yourselves he him his himself she her hers herself it its itself they them their theirs themselves what which who whom this that these those am about above after against before below between during through while up down out off also via per vs etc amp http https www com org net facebook fb post posts page pages comment comments share shares like likes see more less new update updates today yesterday photo photos video videos'
+    ).split(/\s+/)
+  );
+
+  function tokenizeContentText(text) {
+    if (!text || typeof text !== 'string') return [];
+    const matches = text.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}'’-]{2,}/gu);
+    return matches || [];
+  }
+
+  function detectLanguageHint(text) {
+    if (!text || typeof text !== 'string') return { code: 'unknown', label: 'Unknown', confidence: 0 };
+    const letters = (text.match(/\p{L}/gu) || []).length;
+    if (!letters) return { code: 'unknown', label: 'Unknown', confidence: 0 };
+    const scriptCounts = {
+      arabic: (text.match(/[\u0600-\u06FF]/g) || []).length,
+      cyrillic: (text.match(/[\u0400-\u04FF]/g) || []).length,
+      han: (text.match(/[\u4E00-\u9FFF]/g) || []).length,
+      devanagari: (text.match(/[\u0900-\u097F]/g) || []).length,
+      hebrew: (text.match(/[\u0590-\u05FF]/g) || []).length,
+      greek: (text.match(/[\u0370-\u03FF]/g) || []).length,
+      hangul: (text.match(/[\uAC00-\uD7AF]/g) || []).length,
+      thai: (text.match(/[\u0E00-\u0E7F]/g) || []).length,
+    };
+    const scriptLabels = {
+      arabic: { code: 'ar', label: 'Arabic script' },
+      cyrillic: { code: 'ru', label: 'Cyrillic script' },
+      han: { code: 'zh', label: 'Han/CJK script' },
+      devanagari: { code: 'hi', label: 'Devanagari script' },
+      hebrew: { code: 'he', label: 'Hebrew script' },
+      greek: { code: 'el', label: 'Greek script' },
+      hangul: { code: 'ko', label: 'Hangul script' },
+      thai: { code: 'th', label: 'Thai script' },
+    };
+    let topScript = '';
+    let topCount = 0;
+    for (const [name, count] of Object.entries(scriptCounts)) {
+      if (count > topCount) {
+        topCount = count;
+        topScript = name;
+      }
+    }
+    if (topScript && topCount / letters >= 0.25) {
+      const info = scriptLabels[topScript];
+      return { code: info.code, label: info.label, confidence: Math.round((topCount / letters) * 100) / 100 };
+    }
+
+    const languageWords = {
+      en: ['the', 'and', 'you', 'that', 'this', 'with', 'have', 'from', 'for', 'not', 'are', 'was', 'were', 'will', 'our', 'your'],
+      es: ['que', 'los', 'las', 'para', 'por', 'con', 'una', 'uno', 'del', 'este', 'esta', 'como', 'más', 'pero', 'son', 'fue'],
+      fr: ['les', 'des', 'pour', 'dans', 'une', 'avec', 'est', 'sur', 'pas', 'vous', 'nous', 'mais', 'plus', 'cette', 'aux'],
+      de: ['und', 'der', 'die', 'das', 'mit', 'für', 'nicht', 'ein', 'eine', 'auf', 'von', 'ist', 'wir', 'sie', 'auch', 'werden'],
+      pt: ['que', 'para', 'com', 'uma', 'não', 'dos', 'das', 'por', 'mais', 'como', 'mas', 'foi', 'são', 'seus', 'nossa'],
+      id: ['yang', 'dan', 'untuk', 'dengan', 'tidak', 'dari', 'dalam', 'akan', 'pada', 'ini', 'itu', 'kami', 'kita', 'adalah'],
+      tr: ['ve', 'bir', 'için', 'ile', 'bu', 'da', 'de', 'olan', 'daha', 'çok', 'gibi', 'kadar', 'ama', 'değil', 'olarak'],
+    };
+    const tokens = tokenizeContentText(text);
+    const scores = {};
+    for (const [code, words] of Object.entries(languageWords)) {
+      const set = new Set(words);
+      let score = 0;
+      for (const token of tokens) if (set.has(token)) score += 1;
+      scores[code] = score;
+    }
+    const best = Object.entries(scores).sort((a, b) => b[1] - a[1])[0];
+    if (best && best[1] > 0) {
+      const total = Object.values(scores).reduce((a, b) => a + b, 0);
+      return {
+        code: best[0],
+        label: best[0].toUpperCase(),
+        confidence: total ? Math.round((best[1] / total) * 100) / 100 : 0,
+      };
+    }
+    return { code: 'unknown', label: 'Unknown / too short', confidence: 0 };
+  }
+
+  function collectOsintContent(exportData, timeline) {
+    const posts = exportData.posts || [];
+    const positiveWords = new Set('good great excellent amazing success successful win won progress hope support proud happy love beautiful brave hero freedom peace reform truth honest transparent help rescue recover improve better best welcome congratulations thank thanks'.split(/\s+/));
+    const negativeWords = new Set('bad worst crisis danger dangerous warning urgent attack killed dead death injured wounded fraud scam fake liar lie corrupt corruption crime criminal arrested prison war violence explosion bomb disaster fail failed failure problem threat hate angry sad terrible horrible shocking chaos illegal abuse'.split(/\s+/));
+    const claimCueRe = /\b(?:announce|announced|announcement|breaking|urgent|report|reports|confirmed|confirm|official|claim|claims|warning|notice|election|attack|killed|arrested|fraud|scam|fake|exclusive|source|investigation|statement|alert)\b/i;
+
+    const keywordStats = new Map();
+    const languageCounts = new Map();
+    const sentimentByMonth = new Map();
+    const repeatedGroups = new Map();
+    const featurePosts = {
+      hashtag: new Map(),
+      domain: new Map(),
+      keyword: new Map(),
+    };
+    const claimCandidates = [];
+    const claimSeen = new Set();
+    let totalPos = 0;
+    let totalNeg = 0;
+    let totalWords = 0;
+    const postByIdx = new Map();
+
+    for (const p of posts) {
+      postByIdx.set(p.index, p);
+      const text = [p.text || '', p.sharedPost?.text || ''].filter(Boolean).join('\n');
+      const tokens = tokenizeContentText(text);
+      totalWords += tokens.length;
+      const lang = detectLanguageHint(text);
+      if (!languageCounts.has(lang.code)) {
+        languageCounts.set(lang.code, { code: lang.code, label: lang.label, posts: 0, words: 0 });
+      }
+      const lc = languageCounts.get(lang.code);
+      lc.posts += 1;
+      lc.words += tokens.length;
+
+      let pos = 0;
+      let neg = 0;
+      const seenInPost = new Set();
+      for (const token of tokens) {
+        if (OSINT_STOPWORDS.has(token) || token.length < 3 || /^\d+$/.test(token)) continue;
+        if (positiveWords.has(token)) pos += 1;
+        if (negativeWords.has(token)) neg += 1;
+        if (!seenInPost.has(token)) {
+          seenInPost.add(token);
+          let ks = keywordStats.get(token);
+          if (!ks) {
+            ks = { term: token, count: 0, postIndices: new Set() };
+            keywordStats.set(token, ks);
+          }
+          ks.count += 1;
+          ks.postIndices.add(p.index);
+        }
+      }
+      totalPos += pos;
+      totalNeg += neg;
+
+      const epoch = parsePostEpochSeconds(p);
+      const month = epoch ? new Date(epoch * 1000).toISOString().slice(0, 7) : '';
+      if (month) {
+        if (!sentimentByMonth.has(month)) sentimentByMonth.set(month, { month, posts: 0, positiveHits: 0, negativeHits: 0 });
+        const sm = sentimentByMonth.get(month);
+        sm.posts += 1;
+        sm.positiveHits += pos;
+        sm.negativeHits += neg;
+      }
+
+      for (const m of text.matchAll(/(?:^|[^\p{L}\p{N}_])#([\p{L}\p{N}_]{2,60})/gu)) {
+        const tag = m[1].toLowerCase();
+        if (!featurePosts.hashtag.has(tag)) featurePosts.hashtag.set(tag, new Set());
+        featurePosts.hashtag.get(tag).add(p.index);
+      }
+      for (const link of p.links || []) {
+        const parsed = safeParseUrl(unwrapExternalRedirectUrl(link.url || ''));
+        if (parsed && !isPlatformInfraHost(parsed.hostname)) {
+          const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+          if (!featurePosts.domain.has(host)) featurePosts.domain.set(host, new Set());
+          featurePosts.domain.get(host).add(p.index);
+        }
+      }
+
+      const normalizedForDup = text
+        .toLowerCase()
+        .replace(/https?:\/\/\S+/g, ' ')
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (normalizedForDup.length >= 40) {
+        if (!repeatedGroups.has(normalizedForDup)) repeatedGroups.set(normalizedForDup, []);
+        repeatedGroups.get(normalizedForDup).push(p.index);
+      }
+
+      const sentences = text.split(/(?<=[.!?…])\s+|\n+/).map((s) => s.trim()).filter((s) => s.length >= 25 && s.length <= 320);
+      let claimsThisPost = 0;
+      for (const sentence of sentences) {
+        if (claimsThisPost >= 2) break;
+        const hasDigitOrDate = /\d/.test(sentence) || /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i.test(sentence);
+        if (!claimCueRe.test(sentence) && !hasDigitOrDate) continue;
+        const key = sentence.toLowerCase().replace(/\s+/g, ' ').slice(0, 180);
+        if (claimSeen.has(key)) continue;
+        claimSeen.add(key);
+        claimCandidates.push({
+          id: `claim_${stableHash(key)}`,
+          postIndex: p.index,
+          timestamp: p.timestampIso || p.timestamp || '',
+          permalink: p.permalink || '',
+          cueMatched: claimCueRe.test(sentence),
+          hasDigitOrDate,
+          sentence,
+        });
+        claimsThisPost += 1;
+      }
+    }
+
+    const topKeywords = Array.from(keywordStats.values())
+      .map((k) => ({
+        term: k.term,
+        count: k.count,
+        postCount: k.postIndices.size,
+        postIndices: Array.from(k.postIndices).sort((a, b) => a - b).slice(0, 100),
+      }))
+      .sort((a, b) => b.postCount - a.postCount || b.count - a.count || a.term.localeCompare(b.term))
+      .slice(0, 100);
+    for (const kw of topKeywords) {
+      if (kw.postCount >= 2) featurePosts.keyword.set(kw.term, new Set(kw.postIndices));
+    }
+
+    const repeatedPosts = Array.from(repeatedGroups.entries())
+      .filter(([, indices]) => indices.length > 1)
+      .map(([normalized, indices]) => ({
+        id: `repeat_${stableHash(normalized)}`,
+        postCount: indices.length,
+        postIndices: indices.slice().sort((a, b) => a - b),
+        excerpt: normalized.slice(0, 240),
+      }))
+      .sort((a, b) => b.postCount - a.postCount)
+      .slice(0, 50);
+
+    const narrativeClusters = [];
+    for (const [featureType, map] of Object.entries(featurePosts)) {
+      for (const [feature, indexSet] of map.entries()) {
+        const indices = Array.from(indexSet).sort((a, b) => a - b);
+        if (indices.length < 2) continue;
+        if (posts.length >= 8 && indices.length > Math.max(4, Math.floor(posts.length * 0.75))) continue;
+        narrativeClusters.push({
+          id: `narr_${featureType}_${stableHash(feature)}`,
+          featureType,
+          feature,
+          postCount: indices.length,
+          postIndices: indices.slice(0, 100),
+        });
+      }
+    }
+    narrativeClusters.sort((a, b) => b.postCount - a.postCount || a.feature.localeCompare(b.feature));
+
+    const sentimentTimeline = Array.from(sentimentByMonth.values())
+      .sort((a, b) => a.month.localeCompare(b.month))
+      .map((m) => ({
+        month: m.month,
+        posts: m.posts,
+        positiveHits: m.positiveHits,
+        negativeHits: m.negativeHits,
+        polarity: m.positiveHits + m.negativeHits ? Math.round(((m.positiveHits - m.negativeHits) / (m.positiveHits + m.negativeHits)) * 100) / 100 : 0,
+      }));
+
+    return {
+      methodologyNote: 'Language, keyword, sentiment, and claim signals are lightweight offline heuristics for triage. They are not factual verification or coordination proof.',
+      totalWordsAnalyzed: totalWords,
+      languageHints: Array.from(languageCounts.values()).sort((a, b) => b.words - a.words || b.posts - a.posts),
+      topKeywords,
+      repeatedPostGroups: repeatedPosts,
+      narrativeClusters: narrativeClusters.slice(0, 40),
+      claimCandidates: claimCandidates.slice(0, 80),
+      sentimentHeuristic: {
+        note: 'Lexicon-based positive/negative word hit counts; sarcasm, negation, and context are not modeled.',
+        positiveHits: totalPos,
+        negativeHits: totalNeg,
+        polarity: totalPos + totalNeg ? Math.round(((totalPos - totalNeg) / (totalPos + totalNeg)) * 100) / 100 : 0,
+        byMonth: sentimentTimeline,
+      },
+    };
+  }
+
+  function enrichExportEvidence(exportData) {
+    const exportedAt = exportData.exportedAt || new Date().toISOString();
+    const pageUrl = exportData.pageInfo?.url || '';
+    const pageId = exportData.pageInfo?.pageId || '';
+    for (const p of exportData.posts || []) {
+      const postKey = p.postId || stableHash([p.permalink, p.author?.url, p.text, p.timestampIso].join('|'));
+      if (!p.evidenceId) p.evidenceId = `post_${postKey}`;
+      p.provenance = Object.assign({
+        source: 'facebook_session_capture',
+        method: 'dom+passive_network',
+        sourceUrl: p.permalink || pageUrl,
+        capturedAt: p.capturedAt || exportedAt,
+        confidence: p.permalink ? 'observed' : 'observed-partial',
+      }, p.provenance || {});
+
+      for (const r of p.reactors || []) {
+        if (!r.evidenceId) {
+          r.evidenceId = `reactor_${stableHash([postKey, r.profileUrl || r.name || '', r.reactionType || ''].join('|'))}`;
+        }
+        r.provenance = Object.assign({
+          source: 'reactions_dialog_or_graphql',
+          postIndex: p.index,
+          postId: p.postId || '',
+        }, r.provenance || {});
+      }
+
+      const walk = (comments, parentId) => {
+        for (const c of comments || []) {
+          const commentKey = [postKey, parentId || '', c.commentUrl || '', c.authorUrl || c.authorName || '', c.timestamp || '', c.text || ''].join('|');
+          if (!c.evidenceId) c.evidenceId = `comment_${stableHash(commentKey)}`;
+          c.provenance = Object.assign({
+            source: 'comments_dom_or_graphql',
+            postIndex: p.index,
+            postId: p.postId || '',
+            sourceUrl: c.commentUrl || p.permalink || pageUrl,
+            capturedAt: p.capturedAt || exportedAt,
+            confidence: c.commentUrl ? 'observed-linked' : 'observed',
+          }, c.provenance || {});
+          if (c.replies && c.replies.length) walk(c.replies, c.evidenceId);
+        }
+      };
+      walk(p.comments || [], '');
+    }
+  }
+
+  function buildOsintAnalysis(exportData) {
+    const mode = CONFIG.analysisMode || 'full';
+    const analysis = {
+      analysisVersion: '1.0',
+      generatedAt: new Date().toISOString(),
+      mode,
+      methodologyNote: 'All findings are derived from data captured in the current logged-in browser session. Observations are separated from heuristic/inferred leads; validate before relying on any conclusion.',
+      pageLink: {
+        name: exportData.pageInfo?.name || '',
+        pageId: exportData.pageInfo?.pageId || '',
+        url: exportData.pageInfo?.url || '',
+        pivotLinks: buildPivotLinks('page', exportData.pageInfo?.url || '', {
+          pageId: exportData.pageInfo?.pageId || '',
+          name: exportData.pageInfo?.name || '',
+        }),
+      },
+      entities: null,
+      actors: null,
+      timeline: null,
+      media: null,
+      content: null,
+      snapshotDiff: null,
+    };
+    if (mode === 'off') return analysis;
+
+    try {
+      analysis.entities = extractOsintEntities(exportData);
+    } catch (err) {
+      console.warn('[FB Exporter] Entity extraction failed:', err);
+      analysis.entities = { error: String(err && err.message || err), facebookProfiles: [], externalDomains: [], emails: [], phones: [], handles: [], hashtags: [] };
+    }
+    try {
+      analysis.timeline = collectOsintTimeline(exportData);
+    } catch (err) {
+      console.warn('[FB Exporter] Timeline analysis failed:', err);
+      analysis.timeline = { error: String(err && err.message || err) };
+    }
+    if (mode !== 'basic') {
+      try {
+        analysis.actors = collectOsintActorsAndNetwork(exportData);
+      } catch (err) {
+        console.warn('[FB Exporter] Actor/network analysis failed:', err);
+        analysis.actors = { error: String(err && err.message || err), actors: [], network: { nodes: [], edges: [] } };
+      }
+      try {
+        analysis.media = collectOsintMedia(exportData);
+      } catch (err) {
+        console.warn('[FB Exporter] Media analysis failed:', err);
+        analysis.media = { error: String(err && err.message || err), assets: [] };
+      }
+      try {
+        analysis.content = collectOsintContent(exportData, analysis.timeline);
+      } catch (err) {
+        console.warn('[FB Exporter] Content analysis failed:', err);
+        analysis.content = { error: String(err && err.message || err) };
+      }
+    }
+    return analysis;
+  }
+
+  async function computeMediaHashes(exportData, options = {}) {
+    const assets = exportData?.analysis?.media?.assets || [];
+    if (!assets.length) return { attempted: 0, hashed: 0, failed: 0 };
+    if (typeof fetch !== 'function' || typeof crypto === 'undefined' || !crypto.subtle) {
+      return { attempted: 0, hashed: 0, failed: 0, reason: 'fetch or WebCrypto unavailable' };
+    }
+    const max = Math.max(1, Number(options.max || CONFIG.maxMediaHashes) || 100);
+    let attempted = 0;
+    let hashed = 0;
+    let failed = 0;
+    for (const asset of assets) {
+      if (attempted >= max || state.stopped) break;
+      if (asset.sha256 || !/^https?:\/\//i.test(asset.url || '')) continue;
+      if (!asset.kinds?.some((k) => ['image', 'video_poster', 'comment_image', 'video'].includes(k))) continue;
+      attempted += 1;
+      try {
+        const resp = await fetch(asset.url, { credentials: 'omit' });
+        if (!resp || !resp.ok) {
+          failed += 1;
+          continue;
+        }
+        const blob = await resp.blob();
+        if (blob.size > 60 * 1024 * 1024) {
+          failed += 1;
+          asset.hashNote = 'skipped: larger than 60 MB';
+          continue;
+        }
+        const buf = await blob.arrayBuffer();
+        const digest = await crypto.subtle.digest('SHA-256', buf);
+        const bytes = new Uint8Array(digest);
+        asset.sha256 = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+        asset.byteLength = blob.size;
+        asset.mimeType = blob.type || '';
+        asset.sha256Source = 'browser-fetch';
+        hashed += 1;
+      } catch (err) {
+        failed += 1;
+        asset.hashError = String(err && err.message || err).slice(0, 160);
+      }
+    }
+    return { attempted, hashed, failed };
+  }
+
+  function buildPostLookup(exportData) {
+    const map = new Map();
+    for (const p of exportData?.posts || []) {
+      const key = p.postId || p.evidenceId || `idx:${p.index}`;
+      map.set(key, p);
+    }
+    return map;
+  }
+
+  function computeSnapshotDiff(currentExport, previousRecordOrExport) {
+    const prevExport = previousRecordOrExport?.data || previousRecordOrExport;
+    if (!currentExport || !prevExport) {
+      return { available: false, reason: 'No previous snapshot supplied.' };
+    }
+    const prevSavedAt = previousRecordOrExport?.savedAt || prevExport.exportedAt || '';
+    const prevPosts = buildPostLookup(prevExport);
+    const curPosts = buildPostLookup(currentExport);
+
+    const describePost = (p) => ({
+      postId: p.postId || p.evidenceId || '',
+      index: p.index,
+      permalink: p.permalink || '',
+      timestamp: p.timestampIso || p.timestamp || '',
+      excerpt: String(p.text || p.sharedPost?.text || '').replace(/\s+/g, ' ').slice(0, 220),
+      reactionsTotal: p.reactionsSummary?.totalText || '',
+      commentsCaptured: countTotalComments(p.comments || []),
+      reactorsCaptured: (p.reactors || []).length,
+    });
+
+    const postsAdded = [];
+    const postsRemoved = [];
+    const postsChanged = [];
+    let commentsAdded = 0;
+    let commentsRemoved = 0;
+    let reactorsAdded = 0;
+    let reactorsRemoved = 0;
+
+    const collectCommentKeys = (comments, set, prefix) => {
+      for (const c of comments || []) {
+        const key = c.evidenceId || stableHash([c.commentUrl || '', c.authorUrl || c.authorName || '', c.timestamp || '', c.text || ''].join('|'));
+        set.add(key);
+        if (c.replies && c.replies.length) collectCommentKeys(c.replies, set, prefix);
+      }
+    };
+    const collectReactorKeys = (reactors) => {
+      const set = new Set();
+      for (const r of reactors || []) {
+        set.add(r.evidenceId || stableHash([r.profileUrl || r.name || '', r.reactionType || ''].join('|')));
+      }
+      return set;
+    };
+
+    for (const [key, p] of curPosts.entries()) {
+      if (!prevPosts.has(key)) {
+        postsAdded.push(describePost(p));
+        continue;
+      }
+      const before = prevPosts.get(key);
+      const prevComments = new Set();
+      const curComments = new Set();
+      collectCommentKeys(before.comments || [], prevComments, key);
+      collectCommentKeys(p.comments || [], curComments, key);
+      const prevReactors = collectReactorKeys(before.reactors || []);
+      const curReactors = collectReactorKeys(p.reactors || []);
+      let localCAdd = 0;
+      let localCRem = 0;
+      let localRAdd = 0;
+      let localRRem = 0;
+      for (const k of curComments) if (!prevComments.has(k)) localCAdd += 1;
+      for (const k of prevComments) if (!curComments.has(k)) localCRem += 1;
+      for (const k of curReactors) if (!prevReactors.has(k)) localRAdd += 1;
+      for (const k of prevReactors) if (!curReactors.has(k)) localRRem += 1;
+      commentsAdded += localCAdd;
+      commentsRemoved += localCRem;
+      reactorsAdded += localRAdd;
+      reactorsRemoved += localRRem;
+      const textChanged = (before.text || '') !== (p.text || '');
+      const reactionsChanged = (before.reactionsSummary?.totalText || '') !== (p.reactionsSummary?.totalText || '');
+      if (localCAdd || localCRem || localRAdd || localRRem || textChanged || reactionsChanged) {
+        postsChanged.push(Object.assign(describePost(p), {
+          delta: {
+            commentsAdded: localCAdd,
+            commentsRemoved: localCRem,
+            reactorsAdded: localRAdd,
+            reactorsRemoved: localRRem,
+            textChanged,
+            reactionsChanged,
+          },
+        }));
+      }
+    }
+    for (const [key, p] of prevPosts.entries()) {
+      if (!curPosts.has(key)) postsRemoved.push(describePost(p));
+    }
+
+    return {
+      available: true,
+      previousSavedAt: prevSavedAt,
+      currentGeneratedAt: currentExport.exportedAt || new Date().toISOString(),
+      summary: {
+        postsBefore: prevPosts.size,
+        postsAfter: curPosts.size,
+        postsAdded: postsAdded.length,
+        postsRemoved: postsRemoved.length,
+        postsChanged: postsChanged.length,
+        commentsAdded,
+        commentsRemoved,
+        reactorsAdded,
+        reactorsRemoved,
+      },
+      postsAdded: postsAdded.slice(0, 200),
+      postsRemoved: postsRemoved.slice(0, 200),
+      postsChanged: postsChanged.slice(0, 200),
+    };
+  }
+
+  function buildGraphFromExport(exportData) {
+    if (!exportData) exportData = buildExportObject();
+    if (!exportData?.analysis?.actors?.network) {
+      const analysis = buildOsintAnalysis(exportData);
+      if (analysis.actors?.network) {
+        exportData.analysis = Object.assign(exportData.analysis || {}, { actors: analysis.actors });
+      }
+    }
+    const network = exportData?.analysis?.actors?.network || { nodes: [], edges: [] };
+    const nodes = (network.nodes || []).map((n) => ({
+      id: n.id,
+      label: n.label || n.id,
+      type: n.type || 'actor',
+      roles: Array.isArray(n.roles) ? n.roles : [],
+      profileUrl: n.profileUrl || '',
+      reactionCount: n.reactionCount || 0,
+      commentCount: n.commentCount || 0,
+      postCount: n.postCount || 0,
+      engagementScore: n.engagementScore || 0,
+    }));
+    const nodeIds = new Set(nodes.map((n) => n.id));
+    const edges = (network.edges || [])
+      .filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target))
+      .map((e) => ({
+        source: e.source,
+        target: e.target,
+        type: e.type || 'co_engagement',
+        weight: e.weight || 0,
+        postIndices: e.postIndices || [],
+      }));
+    return {
+      directed: Boolean(network.directed),
+      generatedAt: new Date().toISOString(),
+      page: {
+        name: exportData?.pageInfo?.name || '',
+        pageId: exportData?.pageInfo?.pageId || '',
+        url: exportData?.pageInfo?.url || '',
+      },
+      nodes,
+      edges,
+    };
+  }
+
+  function buildGraphML(exportData) {
+    const graph = buildGraphFromExport(exportData);
+    const lines = [];
+    lines.push('<?xml version="1.0" encoding="UTF-8"?>');
+    lines.push('<graphml xmlns="http://graphml.graphdrawing.org/xmlns" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://graphml.graphdrawing.org/xmlns http://graphml.graphdrawing.org/xmlns/1.0/graphml.xsd">');
+    const keys = [
+      ['n_label', 'node', 'label', 'string'],
+      ['n_roles', 'node', 'roles', 'string'],
+      ['n_profile', 'node', 'profileUrl', 'string'],
+      ['n_reactions', 'node', 'reactionCount', 'int'],
+      ['n_comments', 'node', 'commentCount', 'int'],
+      ['n_posts', 'node', 'postCount', 'int'],
+      ['n_score', 'node', 'engagementScore', 'int'],
+      ['e_type', 'edge', 'type', 'string'],
+      ['e_weight', 'edge', 'weight', 'int'],
+      ['e_posts', 'edge', 'postIndices', 'string'],
+    ];
+    for (const [id, domain, attr, type] of keys) {
+      lines.push(`  <key id="${id}" for="${domain}" attr.name="${attr}" attr.type="${type}"/>`);
+    }
+    lines.push('  <graph id="fb_osint_graph" edgedefault="' + (graph.directed ? 'directed' : 'undirected') + '">');
+    for (const n of graph.nodes) {
+      lines.push(`    <node id="${escapeXml(n.id)}">`);
+      lines.push(`      <data key="n_label">${escapeXml(n.label)}</data>`);
+      lines.push(`      <data key="n_roles">${escapeXml(n.roles.join(','))}</data>`);
+      lines.push(`      <data key="n_profile">${escapeXml(n.profileUrl)}</data>`);
+      lines.push(`      <data key="n_reactions">${Number(n.reactionCount) || 0}</data>`);
+      lines.push(`      <data key="n_comments">${Number(n.commentCount) || 0}</data>`);
+      lines.push(`      <data key="n_posts">${Number(n.postCount) || 0}</data>`);
+      lines.push(`      <data key="n_score">${Number(n.engagementScore) || 0}</data>`);
+      lines.push('    </node>');
+    }
+    let edgeId = 0;
+    for (const e of graph.edges) {
+      edgeId += 1;
+      lines.push(`    <edge id="e${edgeId}" source="${escapeXml(e.source)}" target="${escapeXml(e.target)}">`);
+      lines.push(`      <data key="e_type">${escapeXml(e.type)}</data>`);
+      lines.push(`      <data key="e_weight">${Number(e.weight) || 0}</data>`);
+      lines.push(`      <data key="e_posts">${escapeXml((e.postIndices || []).join(','))}</data>`);
+      lines.push('    </edge>');
+    }
+    lines.push('  </graph>');
+    lines.push('</graphml>');
+    return lines.join('\n');
+  }
+
   function buildExportObject(pageInfo) {
     const posts = state.postsOrder.map((key, idx) => {
       const p = state.postsMap.get(key);
@@ -5682,6 +7933,7 @@
 
     const baseExport = {
       exporterVersion: '7.0',
+      schemaVersion: 2,
       exportedAt: new Date().toISOString(),
       pageInfo: resolvedPageInfo,
       summary: {
@@ -5693,10 +7945,561 @@
       },
       diagnostics: state.diagnostics,
       adminInvestigation: null,
+      analysis: null,
       posts,
     };
+    enrichExportEvidence(baseExport);
     baseExport.adminInvestigation = analyzeAdminIndicators(baseExport);
+    if (CONFIG.analysisMode !== 'off') {
+      baseExport.analysis = buildOsintAnalysis(baseExport);
+    }
     return baseExport;
+  }
+
+  function buildHtmlReport(exportData) {
+    const data = exportData || buildExportObject();
+    if (!data.analysis && CONFIG.analysisMode !== 'off') {
+      data.analysis = buildOsintAnalysis(data);
+    }
+    const jsonForScript = JSON.stringify(data)
+      .replace(/</g, '\\u003c')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+    const pageName = escapeHtmlText(data.pageInfo?.name || 'Facebook Page');
+    const pageUrl = escapeHtmlText(data.pageInfo?.url || '');
+    const generatedAt = escapeHtmlText(data.exportedAt || new Date().toISOString());
+    const summary = data.summary || {};
+    const admin = data.adminInvestigation || {};
+    const an = data.analysis || {};
+    const entityCounts = an.entities?.counts || {};
+    const actorSummary = an.actors?.summary || {};
+
+    return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>OSINT Report - ${pageName}</title>
+<style>
+:root{color-scheme:dark;--bg:#0c1018;--panel:#141a25;--panel2:#1a2231;--border:#2b3548;--text:#e6ebf5;--muted:#95a3ba;--accent:#60a5fa;--accent2:#34d399;--warn:#f59e0b;--bad:#f87171}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+header{position:sticky;top:0;z-index:20;background:rgba(12,16,24,.96);border-bottom:1px solid var(--border);padding:14px 22px}
+header h1{margin:0 0 4px;font-size:20px}header .meta{color:var(--muted);font-size:12px;word-break:break-word}
+nav{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}nav a{background:var(--panel2);border:1px solid var(--border);border-radius:999px;padding:4px 10px;font-size:12px;color:var(--text)}
+main{max-width:1320px;margin:0 auto;padding:20px}
+section{margin:0 0 28px;scroll-margin-top:120px}
+section>h2{font-size:18px;margin:0 0 12px;border-left:4px solid var(--accent);padding-left:10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:12px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px}
+.stat{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px;text-align:center}
+.stat b{display:block;font-size:22px;color:#fff}.stat span{font-size:11px;color:var(--muted)}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px;overflow:hidden}
+.panel h3{margin:0 0 10px;font-size:15px}.muted{color:var(--muted)}.small{font-size:12px}
+table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border);vertical-align:top;word-break:break-word}
+th{color:var(--muted);font-weight:600;background:var(--panel2)}
+input,select,button{font:inherit}input[type=search],select{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px}
+button{background:var(--accent);color:#07111f;border:0;border-radius:8px;padding:7px 12px;font-weight:600;cursor:pointer}
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.post{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px}
+.post .head{display:flex;gap:8px;flex-wrap:wrap;align-items:baseline;margin-bottom:8px}
+.post .idx{font-weight:700;color:#fff}.post .body{white-space:pre-wrap;margin:8px 0}
+.pill{display:inline-block;background:var(--panel2);border:1px solid var(--border);border-radius:999px;padding:2px 8px;font-size:11px;margin:2px 4px 2px 0;color:var(--text)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}.chip{background:var(--panel2);border:1px solid var(--border);border-radius:999px;padding:3px 9px;font-size:12px}
+.media-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
+.media-card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:8px;font-size:11px;overflow:hidden}
+.media-card img{width:100%;height:130px;object-fit:cover;border-radius:6px;background:#0a0e15;margin-bottom:6px}
+.media-card .url{word-break:break-all;color:var(--muted)}
+.comment{border-left:2px solid var(--border);margin:6px 0 0 4px;padding:4px 0 4px 10px}
+.comment .who{font-weight:600}.comment .txt{white-space:pre-wrap}
+details{margin:8px 0}summary{cursor:pointer;color:var(--accent)}
+pre{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:10px;overflow:auto;max-height:520px;font-size:11px;white-space:pre-wrap;word-break:break-word}
+.bar-row{display:grid;grid-template-columns:100px 1fr 50px;gap:8px;align-items:center;margin:4px 0;font-size:12px}
+.bar-track{background:var(--panel2);border-radius:4px;height:14px;overflow:hidden}.bar-fill{background:var(--accent);height:100%}
+canvas{width:100%;max-width:1100px;height:auto;background:var(--panel2);border:1px solid var(--border);border-radius:10px}
+.notice{border-left:3px solid var(--warn);padding:8px 10px;background:rgba(245,158,11,.08);border-radius:6px;color:#fcd9a0;font-size:12px;margin:8px 0}
+.raw-link{word-break:break-all}
+@media print{header{position:static}nav{display:none}body{background:#fff;color:#000}.panel,.post,.media-card{border-color:#ccc}}
+</style>
+</head>
+<body>
+<header>
+  <h1>${pageName} — OSINT / Investigation Report</h1>
+  <div class="meta">Exported: ${generatedAt} &nbsp;|&nbsp; Canonical page: ${pageUrl ? `<a href="${pageUrl}" target="_blank" rel="noopener noreferrer">${pageUrl}</a>` : '—'} &nbsp;|&nbsp; Schema v${escapeHtmlText(data.schemaVersion || 2)}</div>
+  <nav>
+    <a href="#overview">Overview</a>
+    <a href="#posts">Posts (${data.posts?.length || 0})</a>
+    <a href="#entities">Entities (${(entityCounts.facebookProfiles || 0) + (entityCounts.externalDomains || 0) + (entityCounts.emails || 0) + (entityCounts.phones || 0)})</a>
+    <a href="#actors">Actors &amp; Network (${actorSummary.totalActors || 0})</a>
+    <a href="#timeline">Timeline</a>
+    <a href="#media">Media</a>
+    <a href="#content">Content</a>
+    <a href="#admin">Admin Leads</a>
+    <a href="#raw">Raw Data</a>
+  </nav>
+</header>
+<main>
+<section id="overview">
+  <h2>Executive Overview</h2>
+  <div id="overviewCards" class="grid"></div>
+  <div class="notice">Observed facts and heuristic leads are intentionally separated. Confirm any attribution, coordination, or admin finding independently before acting on it.</div>
+  <div id="overviewPanels"></div>
+</section>
+<section id="posts">
+  <h2>Post Explorer</h2>
+  <div class="toolbar">
+    <input id="postSearch" type="search" placeholder="Search posts, authors, comments, links...">
+    <span id="postCountLabel" class="muted small"></span>
+  </div>
+  <div id="postsList"></div>
+  <button id="showMorePosts" type="button" style="display:none">Show more posts</button>
+</section>
+<section id="entities">
+  <h2>Entities &amp; Indicators</h2>
+  <div id="entityPanels"></div>
+</section>
+<section id="actors">
+  <h2>Actors, Engagement &amp; Network</h2>
+  <div id="actorSummary" class="grid"></div>
+  <div class="panel"><h3>Co-Engagement / Reply Network</h3><div class="muted small" id="networkNote"></div><canvas id="networkCanvas" width="1100" height="560"></canvas></div>
+  <div id="actorPanels"></div>
+</section>
+<section id="timeline">
+  <h2>Timeline &amp; Behavioral Analysis</h2>
+  <div id="timelinePanels"></div>
+</section>
+<section id="media">
+  <h2>Media Intelligence</h2>
+  <div id="mediaSummary" class="grid"></div>
+  <div id="mediaPanels"></div>
+  <div id="mediaGrid" class="media-grid"></div>
+</section>
+<section id="content">
+  <h2>Content &amp; Narrative Analysis</h2>
+  <div id="contentPanels"></div>
+</section>
+<section id="admin">
+  <h2>Administrator Investigation Leads</h2>
+  <div id="adminPanels"></div>
+</section>
+<section id="raw">
+  <h2>Raw Export</h2>
+  <div class="toolbar"><button id="downloadJsonBtn" type="button">Download full JSON</button><button id="downloadGraphBtn" type="button">Download network JSON</button></div>
+  <pre id="rawPreview"></pre>
+</section>
+</main>
+<script>
+(function () {
+  'use strict';
+  var DATA = ${jsonForScript};
+  var S = DATA.summary || {};
+  var A = DATA.analysis || {};
+  var E = A.entities || {};
+  var ACT = A.actors || {};
+  var TIM = A.timeline || {};
+  var MED = A.media || {};
+  var CON = A.content || {};
+  var ADMIN = DATA.adminInvestigation || {};
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function safeUrl(u) {
+    if (!u) return '';
+    try {
+      var x = new URL(String(u), location.href);
+      if (x.protocol === 'http:' || x.protocol === 'https:') return x.href;
+    } catch (e) {}
+    return '';
+  }
+  function link(u, label) {
+    var s = safeUrl(u);
+    if (!s) return esc(label || u || '');
+    return '<a href="' + esc(s) + '" target="_blank" rel="noopener noreferrer">' + esc(label || s) + '</a>';
+  }
+  function pivotHtml(list) {
+    if (!Array.isArray(list) || !list.length) return '';
+    return list.map(function (p) { return link(p.url, p.label); }).join(' &middot; ');
+  }
+  function setHtml(id, html) { var el = document.getElementById(id); if (el) el.innerHTML = html; }
+  function statCard(value, label) {
+    return '<div class="stat"><b>' + esc(value) + '</b><span>' + esc(label) + '</span></div>';
+  }
+  function kvTable(headers, rows) {
+    if (!rows.length) return '<div class="muted small">No data captured.</div>';
+    return '<div style="overflow:auto"><table><thead><tr>' + headers.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>';
+  }
+  function barRows(obj, limit) {
+    var entries = Object.keys(obj || {}).sort().map(function (k) { return [k, obj[k]]; });
+    if (limit && entries.length > limit) entries = entries.slice(-limit);
+    if (!entries.length) return '<div class="muted small">No timestamped data.</div>';
+    var max = Math.max.apply(null, entries.map(function (e) { return e[1]; })) || 1;
+    return entries.map(function (e) {
+      return '<div class="bar-row"><span>' + esc(e[0]) + '</span><div class="bar-track"><div class="bar-fill" style="width:' + Math.round((e[1] / max) * 100) + '%"></div></div><span>' + esc(e[1]) + '</span></div>';
+    }).join('');
+  }
+  function renderOverview() {
+    var cards = [
+      statCard(S.totalPosts || 0, 'Posts'),
+      statCard(S.totalComments || 0, 'Comments'),
+      statCard(S.totalReactors || 0, 'Reactors captured'),
+      statCard(S.totalImages || 0, 'Images'),
+      statCard(S.totalVideos || 0, 'Videos'),
+      statCard((E.counts && (E.counts.facebookProfiles || 0)) || 0, 'FB profiles'),
+      statCard((E.counts && (E.counts.externalDomains || 0)) || 0, 'External domains'),
+      statCard((ACT.summary && ACT.summary.totalActors) || 0, 'Actors'),
+      statCard((CON.claimCandidates && CON.claimCandidates.length) || 0, 'Claim candidates')
+    ];
+    setHtml('overviewCards', cards.join(''));
+    var html = '';
+    var page = DATA.pageInfo || {};
+    var tr = page.transparency || {};
+    html += '<div class="panel"><h3>Page Identity &amp; Transparency</h3>';
+    html += '<div class="small"><b>Name:</b> ' + esc(page.name || '') + ' &nbsp; <b>Page ID:</b> ' + esc(page.pageId || '') + '</div>';
+    if (page.url) html += '<div class="small"><b>URL:</b> ' + link(page.url) + '</div>';
+    if (page.stats && page.stats.length) html += '<div class="chips" style="margin-top:8px">' + page.stats.map(function (s) { return '<span class="chip">' + esc(s) + '</span>'; }).join('') + '</div>';
+    if (tr.creationDate) html += '<div class="small" style="margin-top:8px"><b>Creation date:</b> ' + esc(tr.creationDate) + '</div>';
+    if (tr.nameChanges && tr.nameChanges.length) html += '<div class="small"><b>Name changes:</b> ' + tr.nameChanges.map(esc).join(' | ') + '</div>';
+    if (tr.adminLocations && tr.adminLocations.length) html += '<div class="small"><b>Manager locations:</b> ' + tr.adminLocations.map(esc).join(' | ') + '</div>';
+    if (tr.managedBy && tr.managedBy.length) html += '<div class="small"><b>Managed by:</b> ' + tr.managedBy.map(esc).join(' | ') + '</div>';
+    if (tr.adLibraryInfo && tr.adLibraryInfo.length) html += '<div class="small"><b>Ad Library info:</b> ' + tr.adLibraryInfo.map(esc).join(' | ') + '</div>';
+    if (A.pageLink && A.pageLink.pivotLinks) html += '<div class="small" style="margin-top:8px"><b>Pivots:</b> ' + pivotHtml(A.pageLink.pivotLinks) + '</div>';
+    html += '</div>';
+    var clues = ADMIN.contactAndInfrastructureClues || {};
+    html += '<div class="panel"><h3>Contact &amp; Infrastructure Clues</h3>';
+    html += '<div class="small"><b>Emails:</b> ' + ((clues.emails || []).map(esc).join(', ') || '—') + '</div>';
+    html += '<div class="small"><b>Phones:</b> ' + ((clues.phones || []).map(esc).join(', ') || '—') + '</div>';
+    html += '<div class="small"><b>External domains:</b> ' + ((clues.externalDomains || []).map(esc).join(', ') || '—') + '</div>';
+    html += '</div>';
+    var sd = A.snapshotDiff;
+    if (sd && sd.available) {
+      var ds = sd.summary || {};
+      html += '<div class="panel"><h3>Snapshot Comparison</h3><div class="muted small">Previous snapshot: ' + esc(sd.previousSavedAt || '') + '</div>';
+      html += '<div class="grid" style="margin-top:8px">' + [
+        statCard(ds.postsAdded || 0, 'New posts'), statCard(ds.postsRemoved || 0, 'Removed posts'),
+        statCard(ds.commentsAdded || 0, 'New comments'), statCard(ds.reactorsAdded || 0, 'New reactors')
+      ].join('') + '</div></div>';
+    } else if (sd) {
+      html += '<div class="panel"><h3>Snapshot Comparison</h3><div class="muted small">' + esc(sd.reason || 'No previous snapshot available.') + '</div></div>';
+    }
+    html += '<div class="panel"><h3>Methodology</h3><div class="small muted">' + esc(A.methodologyNote || '') + '</div></div>';
+    setHtml('overviewPanels', html);
+  }
+  function renderComments(comments) {
+    if (!Array.isArray(comments) || !comments.length) return '<div class="muted small">No comments captured.</div>';
+    return comments.map(function (c) {
+      var h = '<div class="comment"><span class="who">' + esc(c.authorName || 'Unknown') + '</span>';
+      if (c.authorUrl) h += ' ' + link(c.authorUrl, '[profile]');
+      if (c.timestamp) h += ' <span class="muted small">' + esc(c.timestamp) + '</span>';
+      if (c.reactionsCountText) h += ' <span class="pill">' + esc(c.reactionsCountText) + ' reactions</span>';
+      if (c.evidenceId) h += ' <span class="muted small">' + esc(c.evidenceId) + '</span>';
+      h += '<div class="txt">' + esc(c.text || '') + '</div>';
+      if (c.mediaUrls && c.mediaUrls.length) h += '<div class="small">' + c.mediaUrls.map(function (u) { return link(u, 'comment media'); }).join(' | ') + '</div>';
+      if (c.replies && c.replies.length) h += renderComments(c.replies);
+      h += '</div>';
+      return h;
+    }).join('');
+  }
+  function postCard(p) {
+    var h = '<article class="post" data-post-index="' + esc(p.index) + '">';
+    h += '<div class="head"><span class="idx">Post #' + esc(p.index) + '</span>';
+    if (p.author && p.author.name) h += '<span>' + (p.author.url ? link(p.author.url, p.author.name) : esc(p.author.name)) + '</span>';
+    if (p.timestamp) h += '<span class="muted small">' + esc(p.timestamp) + '</span>';
+    if (p.timestampIso) h += '<span class="muted small">' + esc(p.timestampIso) + '</span>';
+    if (p.permalink) h += link(p.permalink, 'permalink');
+    h += '<span class="pill">' + esc(p.evidenceId || p.postId || '') + '</span></div>';
+    h += '<div class="body">' + esc(p.text || '') + '</div>';
+    if (p.sharedPost && (p.sharedPost.text || p.sharedPost.url)) {
+      h += '<div class="panel"><b class="small">Shared post' + (p.sharedPost.author ? ' — ' + esc(p.sharedPost.author) : '') + '</b><div class="small">' + esc(p.sharedPost.text || '') + '</div>' + (p.sharedPost.url ? '<div class="small">' + link(p.sharedPost.url) + '</div>' : '') + '</div>';
+    }
+    var imgs = (p.media && p.media.images) || [];
+    var vids = (p.media && p.media.videos) || [];
+    if (imgs.length || vids.length) {
+      h += '<div class="small" style="margin:6px 0">';
+      imgs.forEach(function (img) { var s = safeUrl(img.url); if (s) h += '<a href="' + esc(s) + '" target="_blank" rel="noopener noreferrer"><img src="' + esc(s) + '" loading="lazy" style="max-width:140px;max-height:100px;border-radius:6px;margin:3px"></a>'; });
+      vids.forEach(function (v) { if (v.url) h += '<div>' + link(v.url, 'Video') + (v.poster ? ' ' + link(v.poster, 'poster') : '') + '</div>'; });
+      h += '</div>';
+    }
+    if (p.links && p.links.length) h += '<div class="small" style="margin:6px 0"><b>Links:</b> ' + p.links.map(function (l) { return link(l.url, l.text || l.url); }).join(' | ') + '</div>';
+    var rs = p.reactionsSummary || {};
+    h += '<div style="margin:8px 0">';
+    if (rs.label || rs.totalText) h += '<span class="pill">' + esc(rs.label || rs.totalText) + '</span>';
+    if (rs.breakdown) Object.keys(rs.breakdown).forEach(function (k) { h += '<span class="pill">' + esc(k) + ': ' + esc(rs.breakdown[k]) + '</span>'; });
+    h += '</div>';
+    if (p.reactors && p.reactors.length) {
+      h += '<details><summary>Reactors captured (' + p.reactors.length + ')</summary><div class="small">';
+      h += p.reactors.map(function (r) { return (r.profileUrl ? link(r.profileUrl, r.name || 'Unknown') : esc(r.name || 'Unknown')) + (r.reactionType ? ' [' + esc(r.reactionType) + ']' : ''); }).join(' &middot; ');
+      h += '</div></details>';
+    }
+    h += '<details><summary>Comments (' + (p.comments ? p.comments.length : 0) + ' top-level)</summary>' + renderComments(p.comments) + '</details>';
+    h += '</article>';
+    return h;
+  }
+  var allPosts = Array.isArray(DATA.posts) ? DATA.posts : [];
+  var shownPosts = 25;
+  function filteredPosts() {
+    var q = (document.getElementById('postSearch').value || '').trim().toLowerCase();
+    if (!q) return allPosts;
+    return allPosts.filter(function (p) {
+      if (!p) return false;
+      var hay = [p.index, p.text, p.permalink, p.author && p.author.name, p.author && p.author.url, JSON.stringify(p.comments || []), JSON.stringify(p.links || [])].join(' ').toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+  }
+  function renderPosts(resetLimit) {
+    if (resetLimit) shownPosts = 25;
+    var list = filteredPosts();
+    var visible = list.slice(0, shownPosts);
+    setHtml('postsList', visible.map(postCard).join('') || '<div class="muted">No matching posts.</div>');
+    document.getElementById('postCountLabel').textContent = 'Showing ' + visible.length + ' of ' + list.length + ' posts';
+    var btn = document.getElementById('showMorePosts');
+    btn.style.display = list.length > visible.length ? 'inline-block' : 'none';
+  }
+  function entityPanel(title, items, renderRow) {
+    var rows = (items || []).map(function (it) { return '<tr>' + renderRow(it) + '</tr>'; });
+    return '<div class="panel"><h3>' + esc(title) + ' (' + (items ? items.length : 0) + ')</h3>' + kvTable(['Entity', 'Count', 'Post #', 'Context', 'Pivots'], rows) + '</div>';
+  }
+  function renderEntities() {
+    var html = '';
+    html += entityPanel('Facebook Profiles', E.facebookProfiles, function (x) {
+      return '<td>' + link(x.url, x.displayName || x.url) + '<div class="muted small">' + esc(x.profileId || '') + '</div></td><td>' + esc(x.count) + '</td><td>' + esc((x.postIndices || []).slice(0, 20).join(', ')) + '</td><td>' + esc((x.contexts || []).join(', ')) + '</td><td>' + pivotHtml(x.pivotLinks) + '</td>';
+    });
+    html += entityPanel('External Domains', E.externalDomains, function (x) {
+      return '<td>' + link((x.sampleUrls || [])[0] || ('https://' + x.domain), x.domain) + '</td><td>' + esc(x.count) + '</td><td>' + esc((x.postIndices || []).slice(0, 20).join(', ')) + '</td><td>' + esc((x.contexts || []).join(', ')) + '</td><td>' + pivotHtml(x.pivotLinks) + '</td>';
+    });
+    html += entityPanel('Emails', E.emails, function (x) {
+      return '<td>' + esc(x.email || '') + '</td><td>' + esc(x.count) + '</td><td>' + esc((x.postIndices || []).join(', ')) + '</td><td>' + esc((x.contexts || []).join(', ')) + '</td><td>' + pivotHtml(x.pivotLinks) + '</td>';
+    });
+    html += entityPanel('Phones', E.phones, function (x) {
+      return '<td>' + esc(x.number || '') + '</td><td>' + esc(x.count) + '</td><td>' + esc((x.postIndices || []).join(', ')) + '</td><td>' + esc((x.contexts || []).join(', ')) + '</td><td>' + pivotHtml(x.pivotLinks) + '</td>';
+    });
+    html += entityPanel('Social Handles / Mentions', E.handles, function (x) {
+      return '<td>' + esc(x.display || '') + ' <span class="muted small">' + esc(x.platform || '') + '</span></td><td>' + esc(x.count) + '</td><td>' + esc((x.postIndices || []).join(', ')) + '</td><td>' + esc((x.contexts || []).join(', ')) + '</td><td>' + pivotHtml(x.pivotLinks) + '</td>';
+    });
+    html += entityPanel('Hashtags', E.hashtags, function (x) {
+      return '<td>' + esc(x.display || '') + '</td><td>' + esc(x.count) + '</td><td>' + esc((x.postIndices || []).slice(0, 20).join(', ')) + '</td><td>' + esc((x.contexts || []).join(', ')) + '</td><td>' + pivotHtml(x.pivotLinks) + '</td>';
+    });
+    setHtml('entityPanels', html);
+  }
+  function actorTable(title, actors) {
+    var rows = (actors || []).map(function (a) {
+      return '<tr><td>' + (a.profileUrl ? link(a.profileUrl, a.name) : esc(a.name)) + '</td><td>' + esc(a.reactionCount || 0) + '</td><td>' + esc(a.commentCount || 0) + '</td><td>' + esc(a.postCount || 0) + '</td><td>' + esc(a.engagementScore || 0) + '</td><td>' + esc((a.postIndices || []).slice(0, 20).join(', ')) + '</td></tr>';
+    });
+    return '<div class="panel"><h3>' + esc(title) + '</h3>' + kvTable(['Actor', 'Reactions', 'Comments', 'Posts', 'Score', 'Post #'], rows) + '</div>';
+  }
+  function renderActors() {
+    var s = ACT.summary || {};
+    setHtml('actorSummary', [
+      statCard(s.totalActors || 0, 'Total actors'), statCard(s.reactors || 0, 'Reactors'),
+      statCard(s.commenters || 0, 'Commenters'), statCard(s.multiPostActors || 0, 'Multi-post actors'),
+      statCard(s.networkNodes || 0, 'Network nodes'), statCard(s.networkEdges || 0, 'Network edges')
+    ].join(''));
+    var net = ACT.network || { nodes: [], edges: [] };
+    setHtml('networkNote', (net.note || '') + ' Focus/reaction/comment lists show capture order, not guaranteed chronology.');
+    var html = '';
+    html += actorTable('Top Reactors (repeat)', ACT.topReactors);
+    html += actorTable('Top Commenters (repeat)', ACT.topCommenters);
+    if (ACT.coEngagementClusters && ACT.coEngagementClusters.length) {
+      html += '<div class="panel"><h3>Co-Engagement Clusters</h3>' + ACT.coEngagementClusters.map(function (c) {
+        return '<div class="small" style="margin:5px 0"><span class="pill">Cluster ' + esc(c.id) + ' · ' + esc(c.size) + ' actors</span> ' + esc((c.names || []).join(', ')) + '</div>';
+      }).join('') + '</div>';
+    }
+    html += actorTable('Actor Directory (top by engagement score)', (ACT.actors || []).slice(0, 250));
+    setHtml('actorPanels', html);
+    drawNetwork();
+  }
+  function drawNetwork() {
+    var canvas = document.getElementById('networkCanvas');
+    if (!canvas || !canvas.getContext) return;
+    var ctx = canvas.getContext('2d');
+    var net = (ACT.network || { nodes: [], edges: [] });
+    var nodes = (net.nodes || []).slice(0, 90);
+    var ids = {};
+    nodes.forEach(function (n, i) { ids[n.id] = i; });
+    var edges = (net.edges || []).filter(function (e) { return ids[e.source] !== undefined && ids[e.target] !== undefined; });
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#1a2231'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    var cx = canvas.width / 2, cy = canvas.height / 2, radius = Math.min(cx, cy) - 55;
+    var pos = {};
+    nodes.forEach(function (n, i) {
+      var angle = (i / Math.max(1, nodes.length)) * Math.PI * 2 - Math.PI / 2;
+      pos[n.id] = { x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * radius };
+    });
+    var maxWeight = 1;
+    edges.forEach(function (e) { if ((e.weight || 1) > maxWeight) maxWeight = e.weight || 1; });
+    edges.forEach(function (e) {
+      var a = pos[e.source], b = pos[e.target]; if (!a || !b) return;
+      ctx.strokeStyle = e.type === 'replied_to' ? 'rgba(52,211,153,.38)' : 'rgba(96,165,250,.28)';
+      ctx.lineWidth = 1 + ((e.weight || 1) / maxWeight) * 2;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    });
+    nodes.forEach(function (n) {
+      var p = pos[n.id]; if (!p) return;
+      var r = 5 + Math.min(12, Math.sqrt(n.engagementScore || 1));
+      var isCommenter = (n.commentCount || 0) > (n.reactionCount || 0);
+      ctx.fillStyle = isCommenter ? '#34d399' : '#60a5fa';
+      ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
+      if (nodes.length <= 70) {
+        ctx.fillStyle = '#dbe5f5'; ctx.font = '11px system-ui,sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText(String(n.label || '').slice(0, 20), p.x, p.y + r + 12);
+      }
+    });
+    if (!nodes.length) {
+      ctx.fillStyle = '#95a3ba'; ctx.font = '16px system-ui,sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('No network nodes captured.', cx, cy);
+    }
+  }
+  function renderTimeline() {
+    var html = '';
+    if (TIM.range) {
+      var r = TIM.range;
+      html += '<div class="grid">' + [
+        statCard(TIM.totalTimestampedPosts || 0, 'Timestamped posts'),
+        statCard(r.spanDays || 0, 'Span days'),
+        statCard(r.activeDays || 0, 'Active days'),
+        statCard(r.averagePostsPerActiveDay || 0, 'Posts / active day')
+      ].join('') + '</div>';
+    }
+    html += '<div class="panel"><h3>Posts by Month (UTC)</h3>' + barRows(TIM.frequencyByMonth, 36) + '</div>';
+    html += '<div class="panel"><h3>Posts by Year (UTC)</h3>' + barRows(TIM.frequencyByYear) + '</div>';
+    html += '<div class="panel"><h3>Posts by Day of Week (UTC)</h3>' + barRows(TIM.weekdayDistributionUtc) + '</div>';
+    html += '<div class="panel"><h3>Publishing Bursts (≥3 posts within 1 hour)</h3>' + kvTable(['Window start', 'Window end', 'Posts', 'Post #'], (TIM.publishingBursts || []).map(function (b) {
+      return '<tr><td>' + esc(b.start) + '</td><td>' + esc(b.end) + '</td><td>' + esc(b.postCount) + '</td><td>' + esc((b.postIndices || []).join(', ')) + '</td></tr>';
+    })) + '</div>';
+    html += '<div class="panel"><h3>Largest Gaps</h3>' + kvTable(['From', 'To', 'Gap days', 'Post #'], (TIM.largestGaps || []).map(function (g) {
+      return '<tr><td>' + esc(g.fromPostIndex) + '</td><td>' + esc(g.toPostIndex) + '</td><td>' + esc(g.gapDays) + '</td><td>' + esc(g.gapHours + ' h') + '</td></tr>';
+    })) + '</div>';
+    var ph = TIM.pageHistory || {};
+    html += '<div class="panel"><h3>Page Transparency Timeline Signals</h3>';
+    html += '<div class="small"><b>Creation:</b> ' + esc(ph.creationDate || '—') + '</div>';
+    html += '<div class="small"><b>Name changes:</b> ' + ((ph.nameChanges || []).map(esc).join(' | ') || '—') + '</div>';
+    html += '<div class="small"><b>Manager locations:</b> ' + ((ph.adminLocations || []).map(esc).join(' | ') || '—') + '</div>';
+    html += '</div>';
+    setHtml('timelinePanels', html);
+  }
+  function renderMedia() {
+    var assets = Array.isArray(MED.assets) ? MED.assets : [];
+    setHtml('mediaSummary', [
+      statCard(MED.totalOccurrences || 0, 'Occurrences'),
+      statCard(MED.uniqueAssets || 0, 'Unique assets'),
+      statCard(MED.reusedAssetCount || 0, 'Reused assets'),
+      statCard((MED.byKind && MED.byKind.image) || 0, 'Images')
+    ].join(''));
+    var html = '';
+    if (MED.reusedAssets && MED.reusedAssets.length) {
+      html += '<div class="panel"><h3>Reused Media Candidates</h3>' + kvTable(['Asset', 'Occurrences', 'Posts', 'Kinds'], MED.reusedAssets.slice(0, 80).map(function (a) {
+        return '<tr><td>' + link(a.url, a.mediaId || a.id) + '</td><td>' + esc(a.occurrenceCount) + '</td><td>' + esc((a.postIndices || []).join(', ')) + '</td><td>' + esc((a.kinds || []).join(', ')) + '</td></tr>';
+      })) + '</div>';
+    }
+    setHtml('mediaPanels', html);
+    var grid = assets.slice(0, 240).map(function (a) {
+      var u = safeUrl(a.url);
+      var isVisual = (a.kinds || []).some(function (k) { return k === 'image' || k === 'video_poster' || k === 'comment_image'; });
+      var h = '<div class="media-card">';
+      if (u && isVisual) h += '<a href="' + esc(u) + '" target="_blank" rel="noopener noreferrer"><img src="' + esc(u) + '" loading="lazy" alt=""></a>';
+      h += '<div><b>' + esc((a.kinds || []).join(', ')) + '</b>' + (a.mediaId ? ' · ID ' + esc(a.mediaId) : '') + '</div>';
+      h += '<div class="url">' + link(a.url, a.id) + '</div>';
+      h += '<div>Posts: ' + esc((a.postIndices || []).slice(0, 20).join(', ')) + ' · Count: ' + esc(a.occurrenceCount) + '</div>';
+      if (a.sha256) h += '<div class="url">SHA-256: ' + esc(a.sha256) + '</div>';
+      if (a.pivotLinks) h += '<div>' + pivotHtml(a.pivotLinks) + '</div>';
+      h += '</div>';
+      return h;
+    }).join('');
+    setHtml('mediaGrid', grid || '<div class="muted">No media captured.</div>');
+  }
+  function renderContent() {
+    var html = '';
+    var sl = CON.sentimentHeuristic || {};
+    html += '<div class="grid">' + [
+      statCard(CON.totalWordsAnalyzed || 0, 'Words analyzed'),
+      statCard(sl.positiveHits || 0, 'Positive hits'),
+      statCard(sl.negativeHits || 0, 'Negative hits'),
+      statCard(sl.polarity || 0, 'Heuristic polarity')
+    ].join('') + '</div>';
+    html += '<div class="panel"><h3>Language Hints</h3>' + kvTable(['Language', 'Posts', 'Words'], (CON.languageHints || []).map(function (l) {
+      return '<tr><td>' + esc(l.label) + ' (' + esc(l.code) + ')</td><td>' + esc(l.posts) + '</td><td>' + esc(l.words) + '</td></tr>';
+    })) + '</div>';
+    html += '<div class="panel"><h3>Top Keywords</h3><div class="chips">' + (CON.topKeywords || []).map(function (k) {
+      return '<span class="chip">' + esc(k.term) + ' · ' + esc(k.postCount) + ' posts / ' + esc(k.count) + ' uses</span>';
+    }).join('') + '</div></div>';
+    html += '<div class="panel"><h3>Repeated Post Text Groups</h3>' + kvTable(['Posts', 'Post #', 'Excerpt'], (CON.repeatedPostGroups || []).map(function (g) {
+      return '<tr><td>' + esc(g.postCount) + '</td><td>' + esc((g.postIndices || []).join(', ')) + '</td><td>' + esc(g.excerpt) + '</td></tr>';
+    })) + '</div>';
+    html += '<div class="panel"><h3>Shared-Feature Narrative Clusters (exploratory)</h3>' + kvTable(['Feature type', 'Feature', 'Posts', 'Post #'], (CON.narrativeClusters || []).map(function (c) {
+      return '<tr><td>' + esc(c.featureType) + '</td><td>' + esc(c.feature) + '</td><td>' + esc(c.postCount) + '</td><td>' + esc((c.postIndices || []).slice(0, 30).join(', ')) + '</td></tr>';
+    })) + '</div>';
+    html += '<div class="panel"><h3>Claim / Announcement Candidates</h3>' + kvTable(['Post #', 'Timestamp', 'Cue', 'Sentence'], (CON.claimCandidates || []).slice(0, 80).map(function (c) {
+      return '<tr><td>' + esc(c.postIndex) + '</td><td>' + esc(c.timestamp) + '</td><td>' + esc(c.cueMatched ? 'cue+context' : 'number/date') + '</td><td>' + esc(c.sentence) + '</td></tr>';
+    })) + '</div>';
+    html += '<div class="panel"><h3>Heuristic Sentiment by Month</h3>' + kvTable(['Month', 'Posts', 'Positive hits', 'Negative hits', 'Polarity'], (sl.byMonth || []).map(function (m) {
+      return '<tr><td>' + esc(m.month) + '</td><td>' + esc(m.posts) + '</td><td>' + esc(m.positiveHits) + '</td><td>' + esc(m.negativeHits) + '</td><td>' + esc(m.polarity) + '</td></tr>';
+    })) + '</div>';
+    setHtml('contentPanels', html);
+  }
+  function renderAdmin() {
+    var html = '';
+    html += '<div class="panel"><h3>Methodology</h3><div class="small muted">' + esc(ADMIN.methodologyNote || '') + '</div></div>';
+    var clues = ADMIN.contactAndInfrastructureClues || {};
+    html += '<div class="panel"><h3>Contact &amp; Infrastructure</h3>' + kvTable(['Type', 'Values'], [
+      '<tr><td>Emails</td><td>' + esc((clues.emails || []).join(', ') || '—') + '</td></tr>',
+      '<tr><td>Phones</td><td>' + esc((clues.phones || []).join(', ') || '—') + '</td></tr>',
+      '<tr><td>External domains</td><td>' + esc((clues.externalDomains || []).join(', ') || '—') + '</td></tr>'
+    ]) + '</div>';
+    html += '<div class="panel"><h3>Direct Admin/Owner Claims</h3>' + kvTable(['Type', 'Post #', 'Author', 'Excerpt'], (ADMIN.directAdminClaims || []).map(function (c, i) {
+      return '<tr><td>' + esc(c.sourceType || i) + '</td><td>' + esc(c.postIndex || '') + '</td><td>' + esc(c.authorName || c.extractedAttribution || '') + '</td><td>' + esc(c.excerpt || '') + '</td></tr>';
+    })) + '</div>';
+    html += '<div class="panel"><h3>Third-Party Admin Mentions (unverified)</h3>' + kvTable(['Post #', 'Commenter', 'Quote'], (ADMIN.thirdPartyAdminMentions || []).map(function (c) {
+      return '<tr><td>' + esc(c.postIndex || '') + '</td><td>' + esc(c.commenterName || '') + '</td><td>' + esc(c.quote || '') + '</td></tr>';
+    })) + '</div>';
+    var sig = ADMIN.editorialAndOperationalSignals || {};
+    html += '<div class="panel"><h3>Operational Signals</h3>';
+    html += '<div class="small"><b>Official/announcement-like posts:</b> ' + esc(sig.officialAnnouncementsCount || 0) + ' &nbsp; <b>AI-labeled posts:</b> ' + esc(sig.aiLabeledPostsCount || 0) + '</div>';
+    html += kvTable(['Burst window start', 'End', 'Posts', 'Post #'], (sig.synchronizedPublishingBursts || []).map(function (b) {
+      return '<tr><td>' + esc(b.windowStart) + '</td><td>' + esc(b.windowEnd) + '</td><td>' + esc(b.count) + '</td><td>' + esc(b.rangeLabel) + '</td></tr>';
+    }));
+    html += '</div>';
+    html += '<div class="panel"><h3>Suggestions / Verification Checklist</h3><ul>' + (ADMIN.suggestions || []).map(function (s) { return '<li class="small" style="margin:5px 0">' + esc(s) + '</li>'; }).join('') + '</ul></div>';
+    html += '<div class="panel"><h3>Behavioral Engagement Leaders (NOT proof of administration)</h3><div class="small muted">' + esc(ADMIN.behavioralEngagementLeaders?.note || '') + '</div>' + kvTable(['Role', 'Name', 'Count', 'Profile'], [
+      ...((ADMIN.behavioralEngagementLeaders && ADMIN.behavioralEngagementLeaders.repeatReactors) || []).map(function (r) { return '<tr><td>Repeat reactor</td><td>' + esc(r.name) + '</td><td>' + esc(r.count) + '</td><td>' + link(r.profileUrl) + '</td></tr>'; }),
+      ...((ADMIN.behavioralEngagementLeaders && ADMIN.behavioralEngagementLeaders.repeatCommenters) || []).map(function (r) { return '<tr><td>Repeat commenter</td><td>' + esc(r.name) + '</td><td>' + esc(r.count) + '</td><td>' + link(r.url) + '</td></tr>'; })
+    ]) + '</div>';
+    setHtml('adminPanels', html);
+  }
+  function initRaw() {
+    var preview = document.getElementById('rawPreview');
+    var raw = JSON.stringify(DATA, null, 2);
+    preview.textContent = raw.length > 40000 ? raw.slice(0, 40000) + '\\n\\n... truncated preview; use Download JSON for full data ...' : raw;
+    function download(name, content, mime) {
+      var blob = new Blob([content], { type: mime });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url; a.download = name; document.body.appendChild(a); a.click();
+      setTimeout(function () { a.remove(); URL.revokeObjectURL(url); }, 3000);
+    }
+    document.getElementById('downloadJsonBtn').addEventListener('click', function () {
+      download('osint_export.json', raw, 'application/json;charset=utf-8');
+    });
+    document.getElementById('downloadGraphBtn').addEventListener('click', function () {
+      var net = ACT.network || { nodes: [], edges: [] };
+      download('osint_network.json', JSON.stringify({ page: DATA.pageInfo || {}, generatedAt: new Date().toISOString(), nodes: net.nodes || [], edges: net.edges || [] }, null, 2), 'application/json;charset=utf-8');
+    });
+  }
+  renderOverview();
+  renderPosts(true);
+  renderEntities();
+  renderActors();
+  renderTimeline();
+  renderMedia();
+  renderContent();
+  renderAdmin();
+  initRaw();
+  document.getElementById('postSearch').addEventListener('input', function () { renderPosts(true); });
+  document.getElementById('showMorePosts').addEventListener('click', function () { shownPosts += 25; renderPosts(false); });
+  window.addEventListener('resize', function () { drawNetwork(); });
+})();
+</script>
+</body>
+</html>`;
   }
 
   function makeSafeFilename(baseName, ext) {
@@ -5743,6 +8546,22 @@
     const csv = buildCsvFromExport(data);
     const filename = makeSafeFilename(data.pageInfo?.name, 'csv');
     triggerFileDownload(csv, 'text/csv;charset=utf-8', filename);
+    return data;
+  }
+
+  function downloadHTMLReport(exportOverride) {
+    const data = exportOverride || buildExportObject();
+    const html = buildHtmlReport(data);
+    const filename = makeSafeFilename(data.pageInfo?.name, 'html');
+    triggerFileDownload(html, 'text/html;charset=utf-8', filename);
+    return data;
+  }
+
+  function downloadGraphML(exportOverride) {
+    const data = exportOverride || buildExportObject();
+    const xml = buildGraphML(data);
+    const filename = makeSafeFilename(`${data.pageInfo?.name || 'facebook_page'}_network`, 'graphml');
+    triggerFileDownload(xml, 'application/graphml+xml;charset=utf-8', filename);
     return data;
   }
 
@@ -5820,7 +8639,7 @@
       borderBottom: '1px solid #2d3343',
       fontWeight: '600',
     });
-    const title = createEl('span', { color: '#60a5fa' }, 'FB Page Exporter v7');
+    const title = createEl('span', { color: '#60a5fa' }, 'FB Page Exporter v7.1 OSINT');
     const minBtn = createEl(
       'button',
       {
@@ -5919,6 +8738,8 @@
     makeToggle('Slow Net 2x', CONFIG.slowInternetMode, (v) => { CONFIG.slowInternetMode = v; });
     makeToggle('Media/About Tabs', CONFIG.fetchMediaTabs, (v) => { CONFIG.fetchMediaTabs = v; });
     makeToggle('Year Filters', CONFIG.sweepByYearFilters, (v) => { CONFIG.sweepByYearFilters = v; });
+    makeToggle('OSINT Analysis', CONFIG.analysisMode !== 'off', (v) => { CONFIG.analysisMode = v ? 'full' : 'off'; });
+    makeToggle('Media SHA-256', CONFIG.fetchMediaHashes, (v) => { CONFIG.fetchMediaHashes = v; });
     body.appendChild(togglesWrap);
 
     function makeBtn(label, bg, onClick) {
@@ -5955,12 +8776,19 @@
     row1.appendChild(stopBtn);
     body.appendChild(row1);
 
-    const row2 = createEl('div', { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '6px' });
+    const row2 = createEl('div', { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' });
     const jsonBtn = makeBtn('Download JSON', '#2563eb', () => downloadJSON());
     const csvBtn = makeBtn('Download CSV', '#059669', () => downloadCSV());
     row2.appendChild(jsonBtn);
     row2.appendChild(csvBtn);
     body.appendChild(row2);
+
+    const row3 = createEl('div', { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' });
+    const htmlBtn = makeBtn('HTML Report', '#7c3aed', () => downloadHTMLReport());
+    const graphBtn = makeBtn('Network GraphML', '#0f766e', () => downloadGraphML());
+    row3.appendChild(htmlBtn);
+    row3.appendChild(graphBtn);
+    body.appendChild(row3);
 
     const recoverBtn = makeBtn('Recover Previous Backup', '#4b5563', async () => {
       const rec = await loadBackupSnapshot();
@@ -6719,6 +9547,7 @@
     state.stopped = false;
     state.startedAt = Date.now();
     state.latestTimestampSeen = '';
+    startUrlLock(typeof location !== 'undefined' ? location.href : '');
     state.postsMap = new Map();
     state.postsOrder = [];
     state.processedElements = new WeakSet();
@@ -6778,6 +9607,7 @@
     } finally {
       await closeAllOpenDialogs();
       state.running = false;
+      stopUrlLock();
       if (state.timerInterval) {
         clearInterval(state.timerInterval);
         state.timerInterval = null;
@@ -6786,27 +9616,59 @@
     }
 
     const finalExport = buildExportObject(pageInfo);
+    if (CONFIG.fetchMediaHashes && finalExport.analysis?.media && !state.stopped) {
+      setStatus('Computing optional media SHA-256 fingerprints...');
+      const hashResult = await computeMediaHashes(finalExport);
+      finalExport.analysis.media.hashSummary = hashResult;
+    }
     if (CONFIG.saveBackupToIndexedDB && finalExport.posts.length > 0) {
+      let previousBackup = null;
+      if (finalExport.analysis) {
+        try {
+          previousBackup = await loadBackupSnapshot();
+        } catch (_) {
+          previousBackup = null;
+        }
+        if (previousBackup && previousBackup.data) {
+          finalExport.analysis.snapshotDiff = computeSnapshotDiff(finalExport, previousBackup);
+        }
+      }
       await saveBackupSnapshot(finalExport);
     }
 
     if (!TEST_MODE && typeof console !== 'undefined' && typeof console.info === 'function' && finalExport.adminInvestigation) {
-      console.info('[FB Exporter v7] Admin Investigation Clues:', {
+      console.info('[FB Exporter v7.1] Admin Investigation Clues:', {
         pageEntity: finalExport.adminInvestigation.pageEntity,
         contactClues: finalExport.adminInvestigation.contactAndInfrastructureClues,
         directClaimsCount: finalExport.adminInvestigation.directAdminClaims.length,
         thirdPartyMentionsCount: finalExport.adminInvestigation.thirdPartyAdminMentions.length,
         suggestions: finalExport.adminInvestigation.suggestions,
       });
+      if (finalExport.analysis?.entities) {
+        console.info('[FB Exporter v7.1] OSINT Analysis Summary:', {
+          entities: finalExport.analysis.entities.counts,
+          actors: finalExport.analysis.actors?.summary,
+          timeline: finalExport.analysis.timeline?.range,
+          media: {
+            uniqueAssets: finalExport.analysis.media?.uniqueAssets,
+            reusedAssetCount: finalExport.analysis.media?.reusedAssetCount,
+          },
+          snapshotDiff: finalExport.analysis.snapshotDiff?.summary || null,
+        });
+      }
     }
 
     const adminClueCount =
       (finalExport.adminInvestigation?.directAdminClaims?.length || 0) +
       (finalExport.adminInvestigation?.thirdPartyAdminMentions?.length || 0);
+    const entityTotal = finalExport.analysis?.entities?.counts
+      ? Object.values(finalExport.analysis.entities.counts).reduce((a, b) => a + (Number(b) || 0), 0)
+      : 0;
+    const actorTotal = finalExport.analysis?.actors?.summary?.totalActors || 0;
 
     if (!state.stopped && CONFIG.autoDownloadOnFinish && finalExport.posts.length > 0) {
       setStatus(
-        `Complete! Downloaded JSON (${finalExport.posts.length} posts, ${finalExport.summary.totalReactors} reactors, ${adminClueCount} admin clues).`
+        `Complete! Downloaded JSON (${finalExport.posts.length} posts, ${finalExport.summary.totalReactors} reactors, ${adminClueCount} admin clues, ${entityTotal} entities, ${actorTotal} actors).`
       );
       downloadJSON(finalExport);
     } else if (state.stopped) {
@@ -6850,8 +9712,21 @@
     resume: resumeExporter,
     isRunning: () => state.running,
     getData: () => buildExportObject(),
+    getAnalysis: () => buildExportObject().analysis,
     downloadJSON,
     downloadCSV,
+    downloadHTML: downloadHTMLReport,
+    downloadReport: downloadHTMLReport,
+    downloadGraphML,
+    buildGraph: buildGraphFromExport,
+    compareSnapshots: computeSnapshotDiff,
+    hashMedia: async (options) => {
+      const data = buildExportObject();
+      if (!data.analysis?.media) return { attempted: 0, hashed: 0, failed: 0 };
+      const result = await computeMediaHashes(data, options || {});
+      await saveBackupSnapshot(data);
+      return result;
+    },
     recoverBackup: loadBackupSnapshot,
     clearBackup: clearBackupSnapshot,
     focusHud: () => {
@@ -6919,6 +9794,21 @@
       extractSinglePost,
       recordExtractedPost,
       buildExportObject,
+      buildOsintAnalysis,
+      extractOsintEntities,
+      collectOsintActorsAndNetwork,
+      collectOsintTimeline,
+      collectOsintMedia,
+      collectOsintContent,
+      enrichExportEvidence,
+      computeSnapshotDiff,
+      buildGraphFromExport,
+      buildGraphML,
+      buildHtmlReport,
+      computeMediaHashes,
+      buildPivotLinks,
+      parseFacebookProfileReference,
+      escapeHtmlText,
       state,
     },
   };
