@@ -1360,6 +1360,7 @@ async function runTests() {
         ]);
         doc.body.appendChild(postEl);
 
+        api.config.visitReactionTabs = true;
         const tabReactors = await api._internals.fetchPostReactors(postEl, '#2', {}, null);
         assert.equal(tabReactors.length, 1);
         assert.equal(tabReactors[0].name, 'Tab Lover');
@@ -1621,6 +1622,7 @@ async function runTests() {
         ]);
         doc.body.appendChild(el(doc, 'div', { role: 'main' }, [postEl]));
 
+        api.config.visitReactionTabs = true;
         const reactors = await api._internals.fetchPostReactors(postEl, '#1', { reactionCountNumeric: 4 }, null);
         assert.equal(scrollEventSeen, true, 'Modal scroller must receive scroll event');
         assert.equal(lastRowScrolledIntoView, true, 'Modal pagination must call lastRow.scrollIntoView');
@@ -1851,6 +1853,7 @@ async function runTests() {
         doc.body.appendChild(el(doc, 'div', { role: 'main' }, [postEl]));
 
         const summary = api._internals.extractReactionsSummary(postEl, null);
+        api.config.visitReactionTabs = true;
         const reactors = await api._internals.fetchPostReactors(postEl, '#1', summary, null);
         const byName = new Map(reactors.map((r) => [r.name, r.reactionType]));
         assert.equal(byName.size, 2);

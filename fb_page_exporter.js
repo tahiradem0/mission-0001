@@ -46,6 +46,7 @@
     fetchCommentReplies: true,
     switchCommentsToAll: true,
     fetchReactors: true,
+    visitReactionTabs: false,
     fetchPageTransparency: true,
     fetchPageTransparencyViaTab: true,
     sweepAllAboutSubtabs: true,
@@ -1565,6 +1566,31 @@
     );
   }
 
+  function isOffFeedUrl(rawUrl) {
+    if (!rawUrl) return false;
+    if (isSinglePostViewUrl(rawUrl)) return true;
+    try {
+      const u = new URL(rawUrl);
+      const sk = u.searchParams.get('sk') || '';
+      if (/^(?:photos|albums|videos|reels|about|mentions|reviews|followers|following|friends|directory)$/i.test(sk)) return true;
+      if (/\/(?:photos|albums|videos|reels|about|mentions|reviews|directory)(?:\/|$)/i.test(u.pathname || '')) return true;
+    } catch (_) {
+      // Ignore invalid URL
+    }
+    return false;
+  }
+
+  async function restoreUrlIfChanged(expectedUrl) {
+    if (typeof location === 'undefined' || !expectedUrl) return false;
+    if (location.href === expectedUrl) return false;
+    state.diagnostics.navigationDriftsPrevented++;
+    try {
+      if (typeof history !== 'undefined' && typeof history.back === 'function') history.back();
+    } catch (_) {}
+    await cancellableSleep(scaledMs(700));
+    return true;
+  }
+
   function resolveCanonicalPageUrl(pageInfo) {
     const rawHref = (pageInfo && pageInfo.url) || (typeof location !== 'undefined' ? location.href : '');
     let origin = 'https://www.facebook.com';
@@ -2152,6 +2178,7 @@
     }
 
     if (allowTabNavigation && CONFIG.fetchPageTransparencyViaTab && !state.stopped) {
+      const aboutStartUrl = typeof location !== 'undefined' ? location.href : '';
       try {
         let aboutTab = findPageNavTab(/^about$/i);
         if (!aboutTab) {
@@ -2165,9 +2192,9 @@
           }
         }
 
-        if (aboutTab) {
+        if (aboutTab && !getNavigatingAnchor(aboutTab)) {
           setStatus('Scanning ALL About & Transparency sub-tabs for page history...');
-          await safeClick(aboutTab, { allowActionButton: true, allowNavigation: true });
+          await safeClick(aboutTab, { allowActionButton: true });
           await cancellableSleep(scaledMs(1500));
           await waitForNetworkSettled(getMainRoot(), scaledMs(10000));
 
@@ -2273,10 +2300,10 @@
                 if (sub.href) return normalizeFacebookUrl(a.getAttribute('href') || '') === sub.href;
                 return getCleanVisibleText(a).trim() === sub.label;
               });
-              if (!liveLink) continue;
+              if (!liveLink || getNavigatingAnchor(liveLink)) continue;
 
               setStatus(`About sub-tab: ${sub.label}...`);
-              await safeClick(liveLink, { allowActionButton: true, allowNavigation: true });
+              await safeClick(liveLink, { allowActionButton: true });
               await cancellableSleep(scaledMs(1200));
               await waitForNetworkSettled(getMainRoot(), scaledMs(10000));
               state.diagnostics.aboutTabsVisited.push(sub.label);
@@ -2284,8 +2311,10 @@
             }
           }
         }
+        await restoreUrlIfChanged(aboutStartUrl);
       } catch (_) {
         // Non-fatal fallback
+        await restoreUrlIfChanged(aboutStartUrl);
       }
     }
 
@@ -2305,6 +2334,7 @@
   async function sweepPageMediaAndCommunityTabs(pageInfo) {
     if (!CONFIG.fetchMediaTabs || TEST_MODE || state.stopped) return;
 
+    const sweepStartUrl = typeof location !== 'undefined' ? location.href : '';
     const findTabByLabel = findPageNavTab;
 
     async function scrollTabGrid(label, collector) {
@@ -2335,9 +2365,9 @@
 
     // 1. Photos & Albums tab
     const photosTab = findTabByLabel(/^photos$/i);
-    if (photosTab && !state.stopped) {
+    if (photosTab && !getNavigatingAnchor(photosTab) && !state.stopped) {
       try {
-        await safeClick(photosTab, { allowActionButton: true, allowNavigation: true });
+        await safeClick(photosTab, { allowActionButton: true });
         await cancellableSleep(scaledMs(1400));
         await waitForNetworkSettled(getMainRoot(), scaledMs(10000));
         state.diagnostics.mediaTabsVisited.push('Photos');
@@ -2360,8 +2390,8 @@
         });
 
         const albumsTab = findTabByLabel(/^albums$/i);
-        if (albumsTab && !state.stopped) {
-          await safeClick(albumsTab, { allowActionButton: true, allowNavigation: true });
+        if (albumsTab && !getNavigatingAnchor(albumsTab) && !state.stopped) {
+          await safeClick(albumsTab, { allowActionButton: true });
           await cancellableSleep(scaledMs(1200));
           await waitForNetworkSettled(getMainRoot(), scaledMs(8000));
           state.diagnostics.mediaTabsVisited.push('Albums');
@@ -2378,9 +2408,9 @@
 
     // 2. Videos / Reels tab
     const videosTab = findTabByLabel(/^(?:videos|reels)$/i);
-    if (videosTab && !state.stopped) {
+    if (videosTab && !getNavigatingAnchor(videosTab) && !state.stopped) {
       try {
-        await safeClick(videosTab, { allowActionButton: true, allowNavigation: true });
+        await safeClick(videosTab, { allowActionButton: true });
         await cancellableSleep(scaledMs(1400));
         await waitForNetworkSettled(getMainRoot(), scaledMs(10000));
         state.diagnostics.mediaTabsVisited.push('Videos/Reels');
@@ -2405,9 +2435,9 @@
 
     // 3. Mentions / Reviews tab
     const communityTab = findTabByLabel(/^(?:mentions|reviews)$/i);
-    if (communityTab && !state.stopped) {
+    if (communityTab && !getNavigatingAnchor(communityTab) && !state.stopped) {
       try {
-        await safeClick(communityTab, { allowActionButton: true, allowNavigation: true });
+        await safeClick(communityTab, { allowActionButton: true });
         await cancellableSleep(scaledMs(1200));
         await waitForNetworkSettled(getMainRoot(), scaledMs(8000));
         state.diagnostics.mediaTabsVisited.push('Mentions/Reviews');
@@ -2417,10 +2447,11 @@
     }
 
     const postsTab = findTabByLabel(/^(?:posts|all)$/i);
-    if (postsTab) {
-      await safeClick(postsTab, { allowActionButton: true, allowNavigation: true }).catch(() => {});
+    if (postsTab && !getNavigatingAnchor(postsTab)) {
+      await safeClick(postsTab, { allowActionButton: true }).catch(() => {});
       await cancellableSleep(500);
     }
+    await restoreUrlIfChanged(sweepStartUrl);
   }
 
   // ===========================================================================
@@ -3439,11 +3470,15 @@
     }
 
     const dialogsBefore = getOpenDialogs();
+    const commentsUrlBefore = typeof location !== 'undefined' ? location.href : '';
     let openedDialog = null;
 
     if (trigger) {
       await safeClick(trigger);
       await cancellableSleep(scaledMs(CONFIG.actionDelayMs));
+      if (typeof location !== 'undefined' && location.href !== commentsUrlBefore) {
+        await restoreUrlIfChanged(commentsUrlBefore);
+      }
       openedDialog = findNewlyOpenedDialog(dialogsBefore);
       await waitForNetworkSettled(openedDialog || postEl, scaledMs(10000));
       if (!openedDialog) {
@@ -3469,6 +3504,17 @@
   // ===========================================================================
   // REACTORS ("PEOPLE WHO REACTS ON EACH POST") EXTRACTION
   // ===========================================================================
+  function isNonReactionControl(el) {
+    if (!el) return false;
+    const txt = getCleanVisibleText(el).trim();
+    const aria = (el.getAttribute('aria-label') || resolveAriaLabelledByText(el) || el.getAttribute('title') || '').trim();
+    const label = `${txt} ${aria}`.trim();
+    if (!label) return false;
+    if (/react/i.test(label)) return false;
+    if (/\b(?:share|shares|send|comment|comments|boost|boost post)\b/i.test(label)) return true;
+    return /\b(?:photo|photos|video|videos|reel|reels|album|albums|gallery|image|images)\b/i.test(label);
+  }
+
   function findReactorModalTriggers(postEl) {
     const ordered = [];
     const seen = new Set();
@@ -3477,6 +3523,7 @@
       if (isInsideNestedArticle(el, postEl)) return;
       if (!isElementVisible(el)) return;
       if (!isSafeNavigationlessButton(el)) return;
+      if (isNonReactionControl(el)) return;
       const txt = getCleanVisibleText(el).trim();
       const aria = (el.getAttribute('aria-label') || resolveAriaLabelledByText(el) || '').trim();
       if (/^\d[\d.,KMB]*\s+(?:comments?|shares?)$/i.test(txt) && !/react/i.test(aria)) return;
@@ -3875,7 +3922,7 @@
         });
       }
 
-      if (typeof location !== 'undefined' && location.href !== locationBefore && isPostPermalink(location.href)) {
+      if (typeof location !== 'undefined' && location.href !== locationBefore) {
         state.diagnostics.navigationDriftsPrevented++;
         try {
           if (typeof history !== 'undefined' && typeof history.back === 'function') history.back();
@@ -3911,6 +3958,7 @@
         const hitMaxCap = CONFIG.maxReactorsPerPost > 0 && reactorsMap.size >= CONFIG.maxReactorsPerPost;
 
         if (
+          CONFIG.visitReactionTabs &&
           !state.stopped &&
           rxTabs.length > 0 &&
           (reactorsMap.size === 0 || missingTypeCount > 0 || (!hitMaxCap && expectedTotal > 0 && reactorsMap.size < expectedTotal))
@@ -5215,7 +5263,7 @@
         if (
           !state.diagnostics.startedOnSinglePost &&
           typeof location !== 'undefined' &&
-          isSinglePostViewUrl(location.href)
+          isOffFeedUrl(location.href)
         ) {
           state.diagnostics.navigationDriftsPrevented++;
           try {
