@@ -48,10 +48,10 @@
     fetchReactors: true,
     visitReactionTabs: false,
     fetchPageTransparency: true,
-    fetchPageTransparencyViaTab: true,
-    sweepAllAboutSubtabs: true,
-    sweepByYearFilters: true,
-    fetchMediaTabs: true,
+    fetchPageTransparencyViaTab: false,
+    sweepAllAboutSubtabs: false,
+    sweepByYearFilters: false,
+    fetchMediaTabs: false,
     fetchHiddenAlbumPhotos: true,
     recoverPostsFromMediaTabs: true,
     expandSeeMore: true,
@@ -81,14 +81,14 @@
 
     labels: {
       seeMore: /^(?:…|\.\.\.)?\s*see more$/i,
-      moreComments: /(?:(?:view|see|show|load)\s+(?:all\s+)?(?:\d[\d.,]*\s+)?(?:more|previous|all|other|\d[\d.,]*)\s+comments?|^\d[\d.,]*\s+(?:more\s+)?comments?$)/i,
-      moreReplies: /(?:(?:view|see|show|load)\s+(?:all\s+)?(?:\d[\d.,]*\s+)?(?:more|previous|all|\d[\d.,]*)\s+repl(?:y|ies)|^\d[\d.,]*\s+(?:more\s+)?repl(?:y|ies)$)/i,
+      moreComments: /^(?:(?:view|see|show|load)\s+(?:all\s+)?(?:\d[\d.,]*\s+)?(?:(?:more|previous|all|other)\s+)?comments?|\d[\d.,]*\s+(?:more|previous)\s+comments?)(?:\s*(?:·|\||\(|\d+\s+of\s+\d+).*|\s+\d+\s+of\s+\d+.*)?$/i,
+      moreReplies: /^(?:(?:view|see|show|load)\s+(?:all\s+)?(?:\d[\d.,]*\s+)?(?:(?:more|previous|all|other)\s+)?repl(?:y|ies)|\d[\d.,]*\s+(?:more\s+)?repl(?:y|ies)|.+\s+replied\s*·\s*\d[\d.,]*\s+repl(?:y|ies))(?:\s*(?:·|\||\(|\d+\s+of\s+\d+).*|\s+\d+\s+of\s+\d+.*)?$/i,
       commentCountButton: /^\d[\d.,KMB]*\s+comments?$/i,
-      commentCountAria: /^(?:\d[\d.,KMB]*\s+comments?|view\s+(?:\d[\d.,]*\s+)?comments?)$/i,
+      commentCountAria: /^(?:\d[\d.,KMB]*\s+comments?\b|(?:view|see|show|load)\s+(?:all\s+)?(?:\d[\d.,]*\s+)?(?:more\s+)?comments?\b)/i,
       shareCountAria: /^(?:\d[\d.,KMB]*\s+shares?)$/i,
-      commentFilterButton: /^(?:most relevant|top comments|newest)$/i,
-      allCommentsMenuItem: /^all comments$/i,
-      seeMorePosts: /^(?:see more posts|show more|see older posts|load more(?: posts)?|try again|retry|reload)$/i,
+      commentFilterButton: /^(?:most relevant(?:\s+comments?)?|top comments|newest(?:\s+comments?)?|all comments|sort by most relevant|most recent)\b/i,
+      allCommentsMenuItem: /^(?:all comments|all)$/i,
+      seeMorePosts: /^(?:see\s+more(?:\s+(?:posts?|stories))?|show\s+more(?:\s+posts?)?|see\s+older\s+posts?|load\s+more(?:\s+posts?)?|view\s+more\s+posts?|more\s+posts?|try\s+again|retry|reload)$/i,
       transparencyTitle: /^(?:page|profile)\s+transparency$/i,
       closeButton: /^close$/i,
       reactorTriggerAria: /(?:see who reacted|all reactions|reacted|reactions?|\band\s+\d[\d.,KMB]*\s+others?\b|^\d[\d.,KMB]*\s+others?$|(?:like|love|care|support|haha|wow|sad|angry)\s*:)/i,
@@ -105,9 +105,11 @@
     return {
       byUrl: new Map(),
       byId: new Map(),
+      byFeedbackId: new Map(),
       byMediaId: new Map(),
       byTextSnippet: new Map(),
       recentReactors: [],
+      recentComments: [],
       transparency: {
         pageId: '',
         pageName: '',
@@ -177,6 +179,14 @@
     return Number.isFinite(f) && f > 0.05 && f <= 1 ? f : 0.3;
   }
 
+  // Fast Mode should shrink timeout budgets as well as sleeps. Without this,
+  // every missed/negative wait blocks for the full multi-second budget.
+  function fastTimeoutMs(ms, floorMs = 300) {
+    const base = Math.max(0, Number(ms) || 0);
+    if (TEST_MODE || !CONFIG.fastMode) return base;
+    return Math.max(Math.min(base, floorMs), Math.round(base * getFastDelayFactor()));
+  }
+
   function sleepRaw(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -204,8 +214,10 @@
   }
 
   async function waitForCondition(predicate, options = {}) {
-    const timeoutMs = options.timeoutMs ?? scaledMs(5000);
-    const intervalMs = options.intervalMs ?? (CONFIG.fastMode ? 80 : 180);
+    const timeoutMs = fastTimeoutMs(options.timeoutMs ?? scaledMs(5000), 300);
+    const baseInterval = options.intervalMs ?? (CONFIG.fastMode ? 80 : 180);
+    const intervalMs =
+      TEST_MODE || !CONFIG.fastMode ? baseInterval : Math.max(25, Math.round(baseInterval * getFastDelayFactor()));
     const deadline = Date.now() + timeoutMs;
 
     while (Date.now() < deadline) {
@@ -373,7 +385,8 @@
       return false;
     }
     const rect = el.getBoundingClientRect();
-    const ownDisplay = getComputedStyleSafe(el).display;
+    const ownStyle = getComputedStyleSafe(el);
+    const ownDisplay = ownStyle.display;
     if (!rect || (rect.width === 0 && rect.height === 0)) {
       if (ownDisplay !== 'contents' && (!el.childElementCount || el.childElementCount === 0)) {
         return true;
@@ -381,32 +394,33 @@
       return false;
     }
 
+    const ownPos = ownStyle.position;
     let anc = el.parentElement;
     for (let depth = 0; anc && anc.nodeType === 1 && depth < 4; depth++) {
       const ancTag = anc.tagName;
       const ancRole = anc.getAttribute ? anc.getAttribute('role') || '' : '';
-      if (ancTag === 'BODY' || ancTag === 'HTML' || ancTag === 'MAIN' || ancRole === 'main' || ancRole === 'feed') {
+      if (ancTag === 'BODY' || ancTag === 'HTML' || ancTag === 'MAIN' || ancRole === 'main' || ancRole === 'feed' || ancRole === 'dialog') {
         break;
       }
       const aStyle = getComputedStyleSafe(anc);
-      if (
-        aStyle.overflow === 'hidden' ||
-        aStyle.overflow === 'clip' ||
-        aStyle.overflowX === 'hidden' ||
-        aStyle.overflowX === 'clip' ||
-        aStyle.overflowY === 'hidden' ||
-        aStyle.overflowY === 'clip'
-      ) {
+      const ovX = aStyle.overflowX || aStyle.overflow || '';
+      const ovY = aStyle.overflowY || aStyle.overflow || '';
+      const clipsX = ovX === 'hidden' || ovX === 'clip';
+      const clipsY = ovY === 'hidden' || ovY === 'clip';
+
+      if (clipsX || clipsY) {
         if (typeof anc.getBoundingClientRect === 'function') {
           const aRect = anc.getBoundingClientRect();
           if (aRect && aRect.width > 0 && aRect.height > 0) {
-            if (
-              rect.bottom <= aRect.top + 0.5 ||
-              rect.top >= aRect.bottom - 0.5 ||
-              rect.right <= aRect.left + 0.5 ||
-              rect.left >= aRect.right - 0.5
-            ) {
-              return true;
+            if (clipsX && (rect.right <= aRect.left + 0.5 || rect.left >= aRect.right - 0.5)) {
+              if (aRect.width <= 120 || ownPos === 'absolute' || ownPos === 'fixed') {
+                return true;
+              }
+            }
+            if (clipsY && (rect.bottom <= aRect.top + 0.5 || rect.top >= aRect.bottom - 0.5)) {
+              if (aRect.height <= 80 || ownPos === 'absolute' || ownPos === 'fixed') {
+                return true;
+              }
             }
           }
         }
@@ -487,6 +501,10 @@
   function getCleanVisibleText(rootEl, options = {}) {
     if (!rootEl) return '';
     const excludePredicate = options.excludePredicate || null;
+    // Fast mode skips getBoundingClientRect/ancestor clipping measurements for
+    // every descendant. Those force layout and are the single biggest DOM cost
+    // inside large comment/reaction dialogs. Hidden-by-style nodes are still skipped.
+    const fast = Boolean(options.fast);
     const parts = [];
 
     function walk(node) {
@@ -498,7 +516,7 @@
       if (node.nodeType !== 1) return;
       if (excludePredicate && excludePredicate(node)) return;
       if (isNodeHiddenByStyle(node)) return;
-      if (isVisuallyClippedInLiveDom(node)) return;
+      if (!fast && isVisuallyClippedInLiveDom(node)) return;
 
       const tag = node.tagName;
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
@@ -527,8 +545,8 @@
       }
 
       const children = Array.from(node.childNodes || []);
-      const style = getComputedStyleSafe(node);
-      const isFlex = typeof style.display === 'string' && style.display.includes('flex');
+      const style = fast ? null : getComputedStyleSafe(node);
+      const isFlex = Boolean(style) && typeof style.display === 'string' && style.display.includes('flex');
 
       if (isFlex && children.length > 1) {
         const withOrder = children.map((ch, idx) => {
@@ -689,12 +707,32 @@
     return false;
   }
 
+  function getFacebookUrlVariants(url) {
+    if (!url || typeof url !== 'string') return [];
+    const variants = [url];
+    if (/^https?:\/\/(?:www|web|m)\.facebook\.com/i.test(url)) {
+      variants.push(url.replace(/^(https?:\/\/)(?:www|web|m)\.facebook\.com/i, '$1www.facebook.com'));
+      variants.push(url.replace(/^(https?:\/\/)(?:www|web|m)\.facebook\.com/i, '$1web.facebook.com'));
+    }
+    return Array.from(new Set(variants));
+  }
+
+  function findStoryCacheByUrl(url) {
+    for (const v of getFacebookUrlVariants(url)) {
+      const hit = state.graphqlCache.byUrl.get(v);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
   function extractMediaIdFromUrl(url) {
     if (!url || typeof url !== 'string') return '';
     const qMatch = url.match(/[?&](?:fbid|v|story_fbid)=(\d{5,})/i);
     if (qMatch) return qMatch[1];
     const pMatch = url.match(/\/(?:videos|reel)\/(\d{5,})/i) || url.match(/\/photos\/(?:[^/?#]+\/)*(\d{6,})/i);
-    return pMatch ? pMatch[1] : '';
+    if (pMatch) return pMatch[1];
+    const pfbidMatch = url.match(/\b(pfbid[0-9A-Za-z]{8,})\b/);
+    return pfbidMatch ? pfbidMatch[1] : '';
   }
 
   function normalizeStoryTextKey(text) {
@@ -708,7 +746,7 @@
   function ensureStoryCacheEntry(postId, permalink) {
     const mediaId = extractMediaIdFromUrl(permalink);
     let entry =
-      (permalink && state.graphqlCache.byUrl.get(permalink)) ||
+      findStoryCacheByUrl(permalink) ||
       (postId && state.graphqlCache.byId.get(postId)) ||
       (mediaId && state.graphqlCache.byMediaId.get(mediaId)) ||
       null;
@@ -738,7 +776,9 @@
     }
     if (permalink) {
       entry.permalink = entry.permalink || permalink;
-      state.graphqlCache.byUrl.set(permalink, entry);
+      for (const v of getFacebookUrlVariants(permalink)) {
+        state.graphqlCache.byUrl.set(v, entry);
+      }
     }
     if (mediaId) {
       if (!entry.mediaIds.includes(mediaId)) entry.mediaIds.push(mediaId);
@@ -800,6 +840,33 @@
     return word === 'support' ? 'Care' : word.charAt(0).toUpperCase() + word.slice(1);
   }
 
+  function inferReactionTypeFromElement(node) {
+    if (!node) return '';
+    const label = (node.getAttribute('alt') || node.getAttribute('aria-label') || node.getAttribute('title') || '').trim();
+    const fromLabel = normalizeReactionLabel(label);
+    if (fromLabel) return fromLabel;
+    const styleRaw = (node.getAttribute && node.getAttribute('style')) || '';
+    const blob = [
+      node.getAttribute && node.getAttribute('src'),
+      node.baseURI ? '' : '',
+      styleRaw,
+      node.className && typeof node.className === 'string' ? node.className : '',
+      node.getAttribute && node.getAttribute('data-visualcompletion'),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const fromBlob = normalizeReactionLabel(blob);
+    if (fromBlob) return fromBlob;
+    if (/thumbs?[-_ ]?up|thumb_up|\blike[sd]?\b|1f44d/i.test(blob)) return 'Like';
+    if (/\blove[sd]?\b|1f60d|1f970/i.test(blob)) return 'Love';
+    if (/\bhaha\b|1f602|1f923/i.test(blob)) return 'Haha';
+    if (/\bwow\b|1f62e|1f631/i.test(blob)) return 'Wow';
+    if (/\bsad\b|1f622|1f614/i.test(blob)) return 'Sad';
+    if (/\bangry\b|1f620|1f621/i.test(blob)) return 'Angry';
+    if (/\bcare\b|\bsupport\b|1f917|1f49c/i.test(blob)) return 'Care';
+    return '';
+  }
+
   function pushUniqueReactor(targetList, reactor) {
     if (!reactor || (!reactor.name && !reactor.profileUrl)) return;
     const key = reactor.profileUrl || `name:${reactor.name}`;
@@ -858,6 +925,150 @@
     return { name, profileUrl, reactionType };
   }
 
+  function getCommentDedupeKey(c) {
+    if (!c) return '';
+    if (c.commentUrl) {
+      const cidMatch = c.commentUrl.match(/[?&](?:reply_comment_id|comment_id)=([^&#]+)/i);
+      if (cidMatch) return `cid:${cidMatch[1]}`;
+      return `url:${c.commentUrl}`;
+    }
+    const who = (c.authorName || '').trim().toLowerCase();
+    const txt = (c.text || '').replace(/\s+/g, ' ').trim().slice(0, 140).toLowerCase();
+    const media = (c.mediaUrls && c.mediaUrls[0]) || '';
+    const when = (c.timestamp || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return `txt:${who}|${txt}|${media}|${when}`;
+  }
+
+  function mergeSingleCommentRecord(target, incoming) {
+    if (!target || !incoming) return target;
+    if (!target.authorName && incoming.authorName) target.authorName = incoming.authorName;
+    if (!target.authorUrl && incoming.authorUrl) target.authorUrl = incoming.authorUrl;
+    if (!target.timestamp && incoming.timestamp) target.timestamp = incoming.timestamp;
+    if (!target.commentUrl && incoming.commentUrl) target.commentUrl = incoming.commentUrl;
+    if ((incoming.text || '').length > (target.text || '').length) target.text = incoming.text;
+    if (!target.reactionsCountText && incoming.reactionsCountText) target.reactionsCountText = incoming.reactionsCountText;
+    if (Array.isArray(incoming.mediaUrls)) {
+      for (const m of incoming.mediaUrls) {
+        if (m && !target.mediaUrls.includes(m)) target.mediaUrls.push(m);
+      }
+    }
+    if (Array.isArray(incoming.replies) && incoming.replies.length > 0) {
+      target.replies = mergeCommentLists(target.replies || [], incoming.replies);
+    }
+    return target;
+  }
+
+  function mergeCommentLists(baseList, extraList) {
+    const out = [];
+    const byKey = new Map();
+    const addOne = (raw) => {
+      if (!raw) return;
+      if (!raw.authorName && !raw.text && (!raw.mediaUrls || raw.mediaUrls.length === 0)) return;
+      const cloned = {
+        authorName: raw.authorName || '',
+        authorUrl: raw.authorUrl || '',
+        timestamp: raw.timestamp || '',
+        commentUrl: raw.commentUrl || '',
+        text: raw.text || '',
+        reactionsCountText: raw.reactionsCountText || '',
+        mediaUrls: Array.isArray(raw.mediaUrls) ? [...raw.mediaUrls] : [],
+        replies: [],
+      };
+      if (Array.isArray(raw.replies) && raw.replies.length > 0) {
+        cloned.replies = mergeCommentLists([], raw.replies);
+      }
+      const key = getCommentDedupeKey(cloned);
+      if (!key) return;
+      if (byKey.has(key)) {
+        mergeSingleCommentRecord(byKey.get(key), cloned);
+      } else {
+        byKey.set(key, cloned);
+        out.push(cloned);
+      }
+    };
+    for (const item of baseList || []) addOne(item);
+    for (const item of extraList || []) addOne(item);
+    return out;
+  }
+
+  function extractBasePostUrlFromCommentUrl(commentUrl) {
+    if (!commentUrl || typeof commentUrl !== 'string') return '';
+    try {
+      const u = new URL(commentUrl);
+      u.searchParams.delete('comment_id');
+      u.searchParams.delete('reply_comment_id');
+      u.searchParams.delete('comment_tracking');
+      return normalizeFacebookUrl(u.toString());
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function extractGraphqlCommentNode(node, seenNodes) {
+    if (!node || typeof node !== 'object') return null;
+    if (!seenNodes) seenNodes = new WeakSet();
+    if (seenNodes.has(node)) return null;
+    seenNodes.add(node);
+
+    const text =
+      (node.preferred_body && typeof node.preferred_body.text === 'string' && node.preferred_body.text) ||
+      (node.body && typeof node.body.text === 'string' && node.body.text) ||
+      '';
+    const authorName =
+      node.author && typeof node.author.name === 'string' ? node.author.name.trim() : '';
+    const rawAuthorUrl =
+      (node.author && (node.author.url || node.author.profile_url || (node.author.id ? `/profile.php?id=${node.author.id}` : ''))) || '';
+    const authorUrl = rawAuthorUrl ? normalizeFacebookUrl(rawAuthorUrl) : '';
+    const rawCommentUrl = node.url || node.wwwURL || node.permalink_url || '';
+    const commentUrl = rawCommentUrl ? normalizeFacebookUrl(rawCommentUrl) : '';
+    const timestamp =
+      typeof node.created_time === 'number' && node.created_time > 1000000000
+        ? new Date(node.created_time * 1000).toISOString()
+        : '';
+
+    const mediaUrls = [];
+    if (node.attachments) {
+      extractMediaFromAttachments(node.attachments, mediaUrls, [], new WeakSet());
+    }
+
+    if (!authorName && !text && mediaUrls.length === 0) return null;
+
+    let reactionsCountText = '';
+    const fb = node.feedback && typeof node.feedback === 'object' ? node.feedback : null;
+    const rxCount =
+      fb?.reactors?.count ??
+      fb?.reaction_count?.count ??
+      fb?.likers?.count ??
+      null;
+    if (typeof rxCount === 'number' && rxCount > 0) {
+      reactionsCountText = String(rxCount);
+    }
+
+    const replies = [];
+    const replyEdges = [
+      ...(Array.isArray(fb?.replies_connection?.edges) ? fb.replies_connection.edges : []),
+      ...(Array.isArray(fb?.comments?.edges) ? fb.comments.edges : []),
+      ...(Array.isArray(fb?.comment_rendering_instance?.comments?.edges) ? fb.comment_rendering_instance.comments.edges : []),
+      ...(Array.isArray(node.replies?.edges) ? node.replies.edges : []),
+    ];
+    for (const rEdge of replyEdges) {
+      const rNode = rEdge && rEdge.node ? rEdge.node : rEdge;
+      const parsedReply = extractGraphqlCommentNode(rNode, seenNodes);
+      if (parsedReply) replies.push(parsedReply);
+    }
+
+    return {
+      authorName,
+      authorUrl,
+      timestamp,
+      commentUrl,
+      text,
+      reactionsCountText,
+      mediaUrls,
+      replies,
+    };
+  }
+
   function ingestJsonObjectIntoCache(rootObj) {
     if (!rootObj || typeof rootObj !== 'object') return;
     const visited = new WeakSet();
@@ -898,6 +1109,9 @@
       );
 
       let nextContext = storyEntryContext;
+      if (!nextContext && typeof obj.id === 'string' && state.graphqlCache.byFeedbackId.has(obj.id)) {
+        nextContext = state.graphqlCache.byFeedbackId.get(obj.id);
+      }
       if (hasStoryFields) {
         const entry = ensureStoryCacheEntry(postId, normUrl);
         nextContext = entry;
@@ -927,6 +1141,9 @@
         }
         if (obj.feedback && typeof obj.feedback === 'object') {
           const fb = obj.feedback;
+          if (typeof fb.id === 'string' && fb.id) {
+            state.graphqlCache.byFeedbackId.set(fb.id, entry);
+          }
           if (fb.reaction_count && typeof fb.reaction_count.count === 'number') {
             entry.reactionCount = fb.reaction_count.count;
           }
@@ -945,6 +1162,44 @@
               }
             }
           }
+          const fbCommentEdges = [
+            ...(Array.isArray(fb.comment_rendering_instance?.comments?.edges) ? fb.comment_rendering_instance.comments.edges : []),
+            ...(Array.isArray(fb.display_comments?.edges) ? fb.display_comments.edges : []),
+            ...(Array.isArray(fb.comments?.edges) ? fb.comments.edges : []),
+            ...(Array.isArray(fb.top_level_comments?.edges) ? fb.top_level_comments.edges : []),
+          ];
+          if (fbCommentEdges.length > 0) {
+            const parsedList = [];
+            const seenC = new WeakSet();
+            for (const cEdge of fbCommentEdges) {
+              const cNode = cEdge && cEdge.node ? cEdge.node : cEdge;
+              const parsedC = extractGraphqlCommentNode(cNode, seenC);
+              if (parsedC) parsedList.push(parsedC);
+            }
+            if (parsedList.length > 0) {
+              entry.comments = mergeCommentLists(entry.comments || [], parsedList);
+            }
+          }
+        }
+      }
+
+      // Standalone GraphQL Comment node ingestion (e.g. from CommentsListComponentsPaginationQuery)
+      if (obj.__typename === 'Comment' && !/(?:^|\.)(?:replies|replies_connection)$/i.test(keyHint || '')) {
+        const parsedComment = extractGraphqlCommentNode(obj, new WeakSet());
+        if (parsedComment) {
+          let targetEntry = nextContext;
+          if (!targetEntry && parsedComment.commentUrl) {
+            const baseUrl = extractBasePostUrlFromCommentUrl(parsedComment.commentUrl);
+            const baseMid = extractMediaIdFromUrl(baseUrl);
+            targetEntry =
+              findStoryCacheByUrl(baseUrl) ||
+              (baseMid && state.graphqlCache.byMediaId.get(baseMid)) ||
+              (baseUrl && isPostPermalink(baseUrl) ? ensureStoryCacheEntry('', baseUrl) : null);
+          }
+          if (targetEntry) {
+            targetEntry.comments = mergeCommentLists(targetEntry.comments || [], [parsedComment]);
+          }
+          state.graphqlCache.recentComments = mergeCommentLists(state.graphqlCache.recentComments || [], [parsedComment]);
         }
       }
 
@@ -1037,7 +1292,7 @@
                     .clone()
                     .text()
                     .then(ingestSsrAndGraphqlText)
-                    .catch(() => {})
+                    .catch(() => { })
                     .finally(() => {
                       state.activeGraphqlRequests = Math.max(0, state.activeGraphqlRequests - 1);
                     });
@@ -1112,7 +1367,7 @@
     if (!el) return true;
     if (el.closest('[contenteditable="true"]')) return true;
 
-    const text = getCleanVisibleText(el).trim();
+    const text = getCleanVisibleText(el, { fast: true }).trim();
     const aria = (el.getAttribute('aria-label') || '').trim();
 
     if (text && CONFIG.labels.avoidActionText.test(text)) return true;
@@ -1169,7 +1424,7 @@
     try {
       if (typeof el.scrollIntoView === 'function') {
         el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
-        await sleepRaw(100);
+        await cancellableSleep(80);
       }
       if (!el.isConnected) return false;
       if (options.usePointerSequence) {
@@ -1238,7 +1493,9 @@
       if (isElementVisible(node) && !node.querySelector('video')) return true;
     }
 
-    const labeled = rootNode.querySelectorAll('[aria-label]');
+    // Narrow the loading-label scan so we do not walk every aria-labelled node on
+    // the page every poll (Facebook has thousands of them).
+    const labeled = rootNode.querySelectorAll('[aria-label*="loading" i], [aria-label*="Loading" i]');
     for (const node of labeled) {
       if (node.closest(noiseSelector)) continue;
       const label = (node.getAttribute('aria-label') || '').trim();
@@ -1260,38 +1517,46 @@
   }
 
   async function waitForNetworkSettled(scope, maxWaitMs) {
-    const timeout = maxWaitMs ?? scaledMs(CONFIG.networkIdleTimeoutMs);
+    const requested = maxWaitMs ?? scaledMs(CONFIG.networkIdleTimeoutMs);
+    const timeout = fastTimeoutMs(requested, 600);
     const deadline = Date.now() + timeout;
-    let sawSpinner = isSpinnerVisible(scope) || state.activeGraphqlRequests > 0;
+    const spinnerInitially = isSpinnerVisible(scope);
+    // Background GraphQL traffic (chat/notifications) can stay active forever, so
+    // do not block on activeGraphqlRequests unless a loading spinner is actually shown.
+    if (!spinnerInitially) return true;
 
-    if (!sawSpinner) return true;
-
-    const pollMs = getFastDelayFactor() < 1 ? 100 : 250;
+    const pollMs = getFastDelayFactor() < 1 ? 60 : 180;
+    let spinnerGoneAt = 0;
+    // Passive GraphQL requests include background chat/notification traffic that can
+    // stay open indefinitely. Once the spinner is gone we only wait a short grace
+    // period for request ingestion instead of blocking for the whole timeout.
+    const requestsGraceMs = TEST_MODE ? 400 : 350;
 
     while (Date.now() < deadline) {
       if (state.stopped) return false;
       await waitWhilePaused();
       if (state.stopped) return false;
 
-      if (isSpinnerVisible(scope) || state.activeGraphqlRequests > 0) {
-        sawSpinner = true;
-        await sleepRaw(pollMs);
-        continue;
-      }
-      if (sawSpinner) {
-        await sleepRaw(pollMs);
-        if (!isSpinnerVisible(scope) && state.activeGraphqlRequests === 0) {
+      const spinnerVisible = isSpinnerVisible(scope);
+      const requestsActive = state.activeGraphqlRequests > 0;
+
+      if (spinnerVisible) {
+        spinnerGoneAt = 0;
+      } else {
+        if (!spinnerGoneAt) spinnerGoneAt = Date.now();
+        if (!requestsActive || Date.now() - spinnerGoneAt >= requestsGraceMs) {
           return true;
         }
-      } else {
-        return true;
       }
+      await sleepRaw(pollMs);
     }
     return false;
   }
 
   function getOpenDialogs() {
-    return Array.from(document.querySelectorAll('div[role="dialog"], [role="dialog"]')).filter(isElementVisible);
+    return Array.from(
+      document.querySelectorAll('div[role="dialog"], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')
+    ).filter((el) => isElementVisible(el) && !el.closest('[data-pagelet*="ProfileHoverCard"]'));
   }
 
   function findNewlyOpenedDialog(previousDialogs) {
@@ -1307,19 +1572,21 @@
 
   async function closeDialogSafely(dialogEl) {
     if (!dialogEl || !dialogEl.isConnected) return true;
+    const isClosed = () => !dialogEl.isConnected || !isElementVisible(dialogEl);
 
-    const closeBtn = Array.from(dialogEl.querySelectorAll('[role="button"], button, [aria-label]')).find((btn) => {
-      const aria = (btn.getAttribute('aria-label') || '').trim();
-      return CONFIG.labels.closeButton.test(aria) && isElementVisible(btn);
-    });
+    const buttons = Array.from(
+      dialogEl.querySelectorAll('[role="button"], button, [aria-label], [tabindex="0"]')
+    ).filter(isElementVisible);
+
+    const closeBtn =
+      buttons.find((btn) => CONFIG.labels.closeButton.test((btn.getAttribute('aria-label') || '').trim())) ||
+      buttons.find((btn) => /^(?:close|done|cancel|ok|×|x)$/i.test(getCleanVisibleText(btn).trim()));
 
     if (closeBtn) {
+      await safeClick(closeBtn, { allowActionButton: true, usePointerSequence: true });
+      if (await waitForCondition(isClosed, { timeoutMs: 3000, intervalMs: 120 })) return true;
       await safeClick(closeBtn, { allowActionButton: true });
-      const closed = await waitForCondition(() => !dialogEl.isConnected || !isElementVisible(dialogEl), {
-        timeoutMs: 3000,
-        intervalMs: 120,
-      });
-      if (closed) return true;
+      if (await waitForCondition(isClosed, { timeoutMs: 1500, intervalMs: 120 })) return true;
     }
 
     try {
@@ -1329,11 +1596,23 @@
       // Ignore
     }
 
-    await waitForCondition(() => !dialogEl.isConnected || !isElementVisible(dialogEl), {
+    await waitForCondition(isClosed, {
       timeoutMs: 2500,
       intervalMs: 120,
     });
-    return !dialogEl.isConnected || !isElementVisible(dialogEl);
+    return isClosed();
+  }
+
+  async function closeAllOpenDialogs() {
+    for (let pass = 0; pass < 3; pass++) {
+      const dialogs = getOpenDialogs();
+      if (dialogs.length === 0) return true;
+      for (const dlg of dialogs) {
+        if (dlg.isConnected) await closeDialogSafely(dlg);
+      }
+      await cancellableSleep(scaledMs(200));
+    }
+    return getOpenDialogs().length === 0;
   }
 
   function findScrollableContainer(rootEl, minOverflow = 5) {
@@ -1345,13 +1624,14 @@
     let bestFallbackOverflow = 0;
 
     for (const el of candidates) {
-      if (!isElementVisible(el)) continue;
-      if (el.closest && el.closest('[role="tablist"], [role="tab"]')) continue;
+      // Cheap rejection first: most elements are not scrollable at all.
       const diff = (el.scrollHeight || 0) - (el.clientHeight || 0);
       if (diff <= minOverflow) continue;
+      if (el.closest && el.closest('[role="tablist"], [role="tab"]')) continue;
 
       const overflowY = getComputedStyleSafe(el).overflowY || '';
       if (overflowY === 'hidden' || overflowY === 'clip') continue;
+      if (!isElementVisible(el)) continue;
 
       if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') {
         if (diff > bestExplicitOverflow) {
@@ -1387,6 +1667,7 @@
               cur.scrollTop = y;
               try { cur.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (_) { }
             },
+            getElement: () => cur,
           };
         }
         cur = cur.parentElement;
@@ -1403,6 +1684,7 @@
           try { window.dispatchEvent(new Event('scroll')); } catch (_) { }
         }
       },
+      getElement: () => docEl,
     };
   }
 
@@ -1425,12 +1707,20 @@
     const aria = (articleEl.getAttribute('aria-label') || '').trim();
     if (/^(?:comment|reply)\b/i.test(aria)) return true;
 
+    // Controls/links inside a nested comment container (even one that uses only
+    // aria-label and not role="article") belong to that comment, not to this article.
+    const insideNestedCommentContainer = (node) => {
+      const c = node.closest &&
+        node.closest('[aria-label^="Comment by"], [aria-label^="Reply by"], [aria-label^="comment by"], [aria-label^="reply by"]');
+      return Boolean(c && c !== articleEl && articleEl.contains(c));
+    };
+
     const ownButtons = Array.from(articleEl.querySelectorAll('[role="button"], button')).filter(
-      (b) => b.closest('[role="article"]') === articleEl
+      (b) => b.closest('[role="article"]') === articleEl && !insideNestedCommentContainer(b)
     );
-    const hasReplyBtn = ownButtons.some((b) => /^reply$/i.test(getCleanVisibleText(b).trim()));
+    const hasReplyBtn = ownButtons.some((b) => /^reply$/i.test(getCleanVisibleText(b, { fast: true }).trim()));
     const hasShareBtn = ownButtons.some((b) => {
-      const txt = getCleanVisibleText(b).trim();
+      const txt = getCleanVisibleText(b, { fast: true }).trim();
       const bAria = (b.getAttribute('aria-label') || '').trim();
       return /^share$/i.test(txt) || /send this to friends/i.test(bAria);
     });
@@ -1438,7 +1728,7 @@
 
     if (!articleEl.hasAttribute('aria-posinset') && !hasShareBtn) {
       const ownLinks = Array.from(articleEl.querySelectorAll('a[href]'))
-        .filter((a) => a.closest('[role="article"]') === articleEl)
+        .filter((a) => a.closest('[role="article"]') === articleEl && !insideNestedCommentContainer(a))
         .slice(0, 4);
       if (ownLinks.some((a) => /[?&](?:comment_id|reply_comment_id)=/i.test(a.getAttribute('href') || ''))) {
         return true;
@@ -1500,17 +1790,20 @@
       addCandidate(art);
     }
 
-    // Priority 4: Structural fallback for cards without aria-posinset or role="article"
-    if (candidates.length === 0) {
+    // Priority 4: Structural fallback for cards without aria-posinset or role="article".
+    // Scan even when some candidates already exist so newly lazy-loaded cards with
+    // different markup are still discovered.
+    {
       const msgNodes = rootNode.querySelectorAll('[data-ad-comet-preview="message"], [data-ad-preview="message"]');
       for (const msg of msgNodes) {
         if (msg.closest('[role="article"]')) continue;
+        if (candidates.some((c) => c === msg || c.contains(msg))) continue;
         let card = msg.parentElement;
         while (card && card.parentElement && card.parentElement !== rootNode) {
           const parentChildren = card.parentElement.children;
-          if (parentChildren && parentChildren.length >= 2 && card.querySelector('h2, h3, h4, strong')) {
+          if (parentChildren && parentChildren.length >= 1 && card.querySelector('h2, h3, h4, strong')) {
             const hasToolbar = Array.from(card.querySelectorAll('[role="button"]')).some((b) =>
-              /^like$/i.test(getCleanVisibleText(b).trim())
+              /^(?:like|comment|share)$/i.test(getCleanVisibleText(b, { fast: true }).trim())
             );
             if (hasToolbar) {
               addCandidate(card);
@@ -1524,7 +1817,9 @@
 
     const valid = candidates.filter((el) => {
       if (!isElementVisible(el)) return false;
-      const text = getCleanVisibleText(el);
+      // Fast text extraction: this runs on every feed scan while scrolling, so
+      // avoiding per-descendant layout measurements matters a lot.
+      const text = getCleanVisibleText(el, { fast: true });
       const hasMedia = Boolean(el.querySelector('img, video'));
       if (!text && !hasMedia) return false;
 
@@ -1584,10 +1879,13 @@
     if (typeof location === 'undefined' || !expectedUrl) return false;
     if (location.href === expectedUrl) return false;
     state.diagnostics.navigationDriftsPrevented++;
-    try {
-      if (typeof history !== 'undefined' && typeof history.back === 'function') history.back();
-    } catch (_) {}
-    await cancellableSleep(scaledMs(700));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (typeof history !== 'undefined' && typeof history.back === 'function') history.back();
+      } catch (_) { }
+      await cancellableSleep(scaledMs(450));
+      if (typeof location !== 'undefined' && location.href === expectedUrl) break;
+    }
     return true;
   }
 
@@ -1885,9 +2183,9 @@
       const isProfilePhp = /\/(?:profile|permalink|photo|watch)\.php$/i.test(u.pathname) || /\/(?:profile|permalink|photo|watch)\.php$/i.test(basePath || '');
       const sameBasePath = Boolean(
         !isProfilePhp &&
-          basePath &&
-          basePath !== '/' &&
-          (u.pathname === basePath || u.pathname.startsWith(`${basePath}/`))
+        basePath &&
+        basePath !== '/' &&
+        (u.pathname === basePath || u.pathname.startsWith(`${basePath}/`))
       );
       return sameProfileId || sameBasePath ? norm : '';
     } catch (_) {
@@ -1989,16 +2287,19 @@
     const mainRoot = getMainRoot();
     if (!mainRoot) return null;
 
-    const headings = Array.from(mainRoot.querySelectorAll('span, h2, h3, div')).filter((n) => {
+    const headings = Array.from(mainRoot.querySelectorAll('span, h2, h3, h4, div')).filter((n) => {
       if (n.closest('[role="article"], [aria-posinset]')) return false;
-      return CONFIG.labels.transparencyTitle.test(getCleanVisibleText(n).trim());
+      // Cheap raw check first (no walking/layout); only exact short matches pass.
+      const raw = (n.textContent || '').trim();
+      if (!raw || raw.length > 80 || !CONFIG.labels.transparencyTitle.test(raw)) return false;
+      return CONFIG.labels.transparencyTitle.test(getCleanVisibleText(n, { fast: true }).trim());
     });
 
     for (const h of headings) {
       let card = h.parentElement;
       for (let up = 0; up < 5 && card && card !== mainRoot; up++) {
         const seeAll = Array.from(card.querySelectorAll('[role="button"], a[role="button"], button')).find((b) =>
-          /^(?:see all|history)$/i.test(getCleanVisibleText(b).trim())
+          /^(?:see all|history)$/i.test(getCleanVisibleText(b, { fast: true }).trim())
         );
         if (seeAll) {
           const dialogsBefore = getOpenDialogs();
@@ -2403,7 +2704,7 @@
             }
           }
         }
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // 2. Videos / Reels tab
@@ -2430,7 +2731,7 @@
             });
           }
         });
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // 3. Mentions / Reviews tab
@@ -2443,12 +2744,12 @@
         state.diagnostics.mediaTabsVisited.push('Mentions/Reviews');
         const txt = getCleanVisibleText(getMainRoot()).trim();
         if (txt) pageInfo.mentionsOrReviews.push(txt.slice(0, 12000));
-      } catch (_) {}
+      } catch (_) { }
     }
 
     const postsTab = findTabByLabel(/^(?:posts|all)$/i);
     if (postsTab && !getNavigatingAnchor(postsTab)) {
-      await safeClick(postsTab, { allowActionButton: true }).catch(() => {});
+      await safeClick(postsTab, { allowActionButton: true }).catch(() => { });
       await cancellableSleep(500);
     }
     await restoreUrlIfChanged(sweepStartUrl);
@@ -2580,8 +2881,8 @@
       (extraHints && extraHints.text) || (reactMeta && reactMeta.messageText) || ''
     );
     const cached =
-      (permalink && state.graphqlCache.byUrl.get(permalink)) ||
-      (reactMeta?.permalink && state.graphqlCache.byUrl.get(reactMeta.permalink)) ||
+      findStoryCacheByUrl(permalink) ||
+      findStoryCacheByUrl(reactMeta?.permalink) ||
       (reactMeta?.postId && state.graphqlCache.byId.get(reactMeta.postId)) ||
       (mediaId && state.graphqlCache.byMediaId.get(mediaId)) ||
       (textKey.length >= 15 && state.graphqlCache.byTextSnippet.get(textKey)) ||
@@ -2601,6 +2902,7 @@
         breakdown: {},
         mediaUrls: [],
         videoUrls: [],
+        comments: [],
         reactors: [],
       },
       reactMeta || {}
@@ -2621,6 +2923,9 @@
     merged.breakdown = Object.assign({}, cached.breakdown, merged.breakdown);
     merged.mediaUrls = Array.from(new Set([...(merged.mediaUrls || []), ...(cached.imageUrls || [])]));
     merged.videoUrls = Array.from(new Set([...(merged.videoUrls || []), ...(cached.videoUrls || [])]));
+    if (Array.isArray(cached.comments) && cached.comments.length > 0) {
+      merged.comments = mergeCommentLists(merged.comments || [], cached.comments);
+    }
     if (Array.isArray(cached.reactors)) {
       for (const r of cached.reactors) pushUniqueReactor(merged.reactors, r);
     }
@@ -2638,30 +2943,94 @@
     return postEl.contains(closestArt);
   }
 
-  async function revealHoverLinks(postEl) {
-    const links = Array.from(postEl.querySelectorAll('a[role="link"], span[role="link"], a[href]'));
+  function isInsideCommentRegion(el, postEl) {
+    if (!el || typeof el.closest !== 'function') return false;
+    const region = el.closest(
+      '[aria-label^="Comment by"], [aria-label^="Reply by"], [aria-label^="comment by"], [aria-label^="reply by"], [data-comet-comment]'
+    );
+    if (!region) return false;
+    if (postEl && (region === postEl || !postEl.contains(region))) return false;
+    return true;
+  }
+
+  function isProfileHoverRisk(el, postEl) {
+    if (!el) return true;
+    if (el.closest && el.closest('h1, h2, h3, h4, strong, [data-hovercard], [data-hovercard-type="user"], [data-hovercard-type="profile"]')) {
+      return true;
+    }
+    const profileUrl = (el.getAttribute && (el.getAttribute('data-hovercard') || el.getAttribute('href') || '')) || '';
+    if (/profile\.php|\/people\/|\/friends|\/followers|\/about|\/photos|\/videos|\/reel\//i.test(profileUrl)) return true;
+    const aria = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || '')) || '';
+    if (/profile|profile picture|photo|video|friend|follow/i.test(aria)) return true;
+    // Any anchor that looks like an author/name link is a hover-card risk.
+    if (el.parentElement && el.parentElement.closest && el.parentElement.closest('h2, h3, h4, strong')) return true;
+    return false;
+  }
+
+  async function dismissProfileHoverCards() {
+    if (typeof document === 'undefined') return;
+    try {
+      // Do NOT scan every [data-visualcompletion="ignore"] node (Facebook uses that
+      // attribute on thousands of feed elements). Hover cards are dialogs or
+      // pagelets explicitly marked as hovercards, and the text check is cheap.
+      const hoverCards = Array.from(document.querySelectorAll('[role="dialog"], [data-pagelet*="HoverCard"], [data-pagelet*="hovercard"]'))
+        .filter((el) => {
+          if (/hover\s*card|link preview/i.test(el.getAttribute('data-pagelet') || '')) return isElementVisible(el);
+          if (!/press the up arrow key/i.test(el.textContent || '')) return false;
+          return isElementVisible(el) && /press the up arrow key to access the link preview/i.test(getCleanVisibleText(el, { fast: true }));
+        });
+      if (hoverCards.length === 0) return;
+      const active = document.activeElement;
+      if (active && typeof active.dispatchEvent === 'function' && typeof MouseEvent === 'function') {
+        try {
+          active.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, cancelable: true, relatedTarget: document.body }));
+          active.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true, cancelable: true, relatedTarget: document.body }));
+        } catch (_) { }
+      }
+      try {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+        document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+      } catch (_) { }
+      await sleepRaw(60);
+    } catch (_) {
+      // Never let hover-card cleanup break extraction
+    }
+  }
+
+  async function revealHoverLinks(postEl, skipIfAlreadyKnown) {
+    // Deliberately do NOT hover profile links or author headings: Facebook opens a
+    // profile preview card that blocks the feed. The only safe hover targets are
+    // timestamp anchors whose visible text is exclusively a relative/absolute date.
+    if (skipIfAlreadyKnown || !postEl) return;
+    const links = Array.from(postEl.querySelectorAll('a[href="#"], a[role="link"]'));
     let hovered = 0;
     for (const a of links) {
       if (isInsideNestedArticle(a, postEl)) continue;
-      const href = a.getAttribute('href') || '';
-      const aria = a.getAttribute('aria-label') || a.getAttribute('aria-labelledby') || '';
-      if (href === '#' || !href || isPostPermalink(href) || aria) {
-        dispatchHoverEvents(a);
-        hovered++;
-        if (hovered >= 20) break;
-      }
+      if (isProfileHoverRisk(a, postEl)) continue;
+      if (a.closest('[data-hovercard], [aria-haspopup="dialog"]')) continue;
+      const txt = getCleanVisibleText(a, { fast: true }).trim();
+      if (!txt || !TIMESTAMP_REGEX.test(txt)) continue;
+      try {
+        if (typeof MouseEvent === 'function') {
+          a.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: false }));
+        }
+      } catch (_) { }
+      hovered++;
+      if (hovered >= 2) break;
     }
     if (hovered > 0) {
-      await sleepRaw(180);
+      await sleepRaw(60);
+      await dismissProfileHoverCards();
     }
   }
 
   async function expandPostSeeMore(postEl) {
     if (!CONFIG.expandSeeMore) return;
-    for (let pass = 0; pass < 4; pass++) {
-      const buttons = Array.from(postEl.querySelectorAll('[role="button"], button, a'));
+    for (let pass = 0; pass < 5; pass++) {
+      const buttons = Array.from(postEl.querySelectorAll('[role="button"], button, [role="link"], [tabindex="0"]'));
       const seeMoreBtn = buttons.find((btn) => {
         if (isInsideNestedArticle(btn, postEl)) return false;
+        if (btn.closest('[aria-label^="Comment by"], [aria-label^="Reply by"], [role="article"] [role="article"]')) return false;
         if (!isElementVisible(btn)) return false;
         if (!isSafeNavigationlessButton(btn)) return false;
         const txt = getCleanVisibleText(btn).trim();
@@ -2669,15 +3038,15 @@
       });
       if (!seeMoreBtn) break;
       await safeClick(seeMoreBtn);
-      await cancellableSleep(scaledMs(450));
-      await waitForNetworkSettled(postEl, scaledMs(4000));
+      await cancellableSleep(scaledMs(300));
+      await waitForNetworkSettled(postEl, scaledMs(3000));
     }
   }
 
   function extractPostAuthor(postEl) {
     const headingEls = Array.from(postEl.querySelectorAll('h2, h3, h4, strong'));
     for (const h of headingEls) {
-      if (isInsideNestedArticle(h, postEl)) continue;
+      if (isInsideNestedArticle(h, postEl) || isInsideCommentRegion(h, postEl)) continue;
       const link = h.querySelector('a[href]');
       if (link) {
         const name = getCleanVisibleText(link).trim();
@@ -2690,7 +3059,7 @@
 
     const firstLinks = Array.from(postEl.querySelectorAll('a[href]'));
     for (const a of firstLinks) {
-      if (isInsideNestedArticle(a, postEl)) continue;
+      if (isInsideNestedArticle(a, postEl) || isInsideCommentRegion(a, postEl)) continue;
       const name = getCleanVisibleText(a).trim();
       if (name && name.length > 1 && !/^\d+[smhdw]$/i.test(name)) {
         return { name, url: normalizeFacebookUrl(a.getAttribute('href') || '') };
@@ -2710,7 +3079,7 @@
     let timestampIso = reactMeta?.timestampIso || '';
 
     const abbr = postEl.querySelector('abbr[data-utime], abbr');
-    if (abbr && !isInsideNestedArticle(abbr, postEl)) {
+    if (abbr && !isInsideNestedArticle(abbr, postEl) && !isInsideCommentRegion(abbr, postEl)) {
       utime = utime || abbr.getAttribute('data-utime') || '';
       timestamp = getCleanVisibleText(abbr).trim();
       timestampDetail = abbr.getAttribute('title') || abbr.getAttribute('aria-label') || '';
@@ -2718,7 +3087,7 @@
 
     const links = Array.from(postEl.querySelectorAll('a[href], a[role="link"], span[role="link"]'));
     for (const a of links) {
-      if (isInsideNestedArticle(a, postEl)) continue;
+      if (isInsideNestedArticle(a, postEl) || isInsideCommentRegion(a, postEl)) continue;
       const rawHref = a.getAttribute('href') || '';
       const norm = normalizeFacebookUrl(rawHref);
       const txt = getCleanVisibleText(a).trim() || (a.innerText ? a.innerText.trim() : '');
@@ -2746,7 +3115,7 @@
     if (!timestamp) {
       const spans = Array.from(postEl.querySelectorAll('span[id], span[aria-label], span[aria-labelledby]'));
       for (const sp of spans) {
-        if (isInsideNestedArticle(sp, postEl)) continue;
+        if (isInsideNestedArticle(sp, postEl) || isInsideCommentRegion(sp, postEl)) continue;
         const txt = getCleanVisibleText(sp).trim();
         const aria = (sp.getAttribute('aria-label') || resolveAriaLabelledByText(sp) || '').trim();
         if (TIMESTAMP_REGEX.test(txt)) {
@@ -2794,7 +3163,7 @@
 
     const messageNodes = Array.from(
       postEl.querySelectorAll('[data-ad-comet-preview="message"], [data-ad-preview="message"]')
-    ).filter((n) => !isInsideNestedArticle(n, postEl) && !(sharedRoot && sharedRoot.contains(n)));
+    ).filter((n) => !isInsideNestedArticle(n, postEl) && !isInsideCommentRegion(n, postEl) && !(sharedRoot && sharedRoot.contains(n)));
 
     const textBlocks = [];
     const seenTexts = new Set();
@@ -2817,7 +3186,7 @@
     if (textBlocks.length === 0) {
       const dirAutoNodes = Array.from(postEl.querySelectorAll('div[dir="auto"], span[dir="auto"]'));
       for (const node of dirAutoNodes) {
-        if (isInsideNestedArticle(node, postEl)) continue;
+        if (isInsideNestedArticle(node, postEl) || isInsideCommentRegion(node, postEl)) continue;
         if (sharedRoot && sharedRoot.contains(node)) continue;
         if (node.closest('h2, h3, h4, [role="button"], button, [contenteditable="true"]')) continue;
         if (node.parentElement && node.parentElement.closest('div[dir="auto"]')) continue;
@@ -2909,7 +3278,7 @@
 
     const imgEls = Array.from(postEl.querySelectorAll('img'));
     for (const img of imgEls) {
-      if (isInsideNestedArticle(img, postEl)) continue;
+      if (isInsideNestedArticle(img, postEl) || isInsideCommentRegion(img, postEl)) continue;
       if (isLikelyUiIconOrEmojiImg(img, postEl)) continue;
 
       const url = img.getAttribute('src') || img.src || '';
@@ -2929,7 +3298,7 @@
 
     const svgImgs = Array.from(postEl.querySelectorAll('svg image'));
     for (const sImg of svgImgs) {
-      if (isInsideNestedArticle(sImg, postEl)) continue;
+      if (isInsideNestedArticle(sImg, postEl) || isInsideCommentRegion(sImg, postEl)) continue;
       const url = sImg.getAttribute('xlink:href') || sImg.getAttribute('href') || '';
       if (!url || seenImgUrls.has(url) || isSmallAvatarUrl(url)) continue;
 
@@ -2961,7 +3330,7 @@
     const seenVideos = new Set();
     const videoEls = Array.from(postEl.querySelectorAll('video'));
     for (const v of videoEls) {
-      if (isInsideNestedArticle(v, postEl)) continue;
+      if (isInsideNestedArticle(v, postEl) || isInsideCommentRegion(v, postEl)) continue;
       const sourceEl = v.querySelector('source[src]');
       const url = v.getAttribute('src') || (sourceEl && sourceEl.getAttribute('src')) || '';
       const poster = v.getAttribute('poster') || '';
@@ -2980,7 +3349,7 @@
     const seenLinks = new Set();
     const anchorEls = Array.from(postEl.querySelectorAll('a[href]'));
     for (const a of anchorEls) {
-      if (isInsideNestedArticle(a, postEl)) continue;
+      if (isInsideNestedArticle(a, postEl) || isInsideCommentRegion(a, postEl)) continue;
       const norm = normalizeFacebookUrl(a.getAttribute('href') || '');
       if (!norm || norm === authorUrl || norm === permalink || seenLinks.has(norm)) continue;
       if (!norm.startsWith('http')) continue;
@@ -3023,38 +3392,99 @@
     return Math.round(val * mult);
   }
 
-  function findFeedbackSummaryRow(postEl, reactionTriggerNodes) {
-    const firstTrigger = reactionTriggerNodes && reactionTriggerNodes[0];
-    if (firstTrigger) {
-      let cur = firstTrigger.parentElement;
-      for (let up = 0; up < 4 && cur && cur !== postEl; up++) {
-        const textLen = (getCleanVisibleText(cur) || '').length;
-        const buttons = cur.querySelectorAll('[role="button"], [role="link"], button, span[role="button"], a[role="button"]');
-        if (buttons.length >= 2 && textLen > 0 && textLen < 220) {
-          return cur;
-        }
-        cur = cur.parentElement;
-      }
-    }
+  function getElementAriaText(el) {
+    if (!el || typeof el.getAttribute !== 'function') return '';
+    return (
+      el.getAttribute('aria-label') ||
+      resolveAriaLabelledByText(el) ||
+      el.getAttribute('title') ||
+      ''
+    ).trim();
+  }
 
-    const toolbars = Array.from(postEl.querySelectorAll('[role="toolbar"]')).filter(
-      (tb) => !isInsideNestedArticle(tb, postEl)
-    );
-    for (const tb of toolbars) {
-      let cur = tb;
-      for (let up = 0; up < 3 && cur && cur !== postEl; up++) {
-        let prev = cur.previousElementSibling || null;
-        if (!prev && cur.parentElement && cur.parentElement.children) {
-          const siblings = cur.parentElement.children;
-          const idx = siblings.indexOf(cur);
-          if (idx > 0) prev = siblings[idx - 1];
-        }
-        if (prev && !isInsideNestedArticle(prev, postEl)) {
-          const txt = (getCleanVisibleText(prev) || '').trim();
-          if (txt && txt.length < 220) return prev;
-        }
-        cur = cur.parentElement;
+  function getDescendantAriaSignal(el) {
+    if (!el || typeof el.querySelectorAll !== 'function') return '';
+    const bits = [];
+    const nodes = el.querySelectorAll('[aria-label], [aria-labelledby], [title], img[alt], svg, use, i, [class]');
+    let count = 0;
+    for (const n of Array.from(nodes)) {
+      if (count >= 16) break;
+      const a = (n.getAttribute && (n.getAttribute('aria-label') || resolveAriaLabelledByText(n) || n.getAttribute('title') || n.getAttribute('alt') || '')) || '';
+      if (a) bits.push(a);
+      if (n.tagName === 'IMG' || n.tagName === 'USE' || n.tagName === 'svg' || n.tagName === 'SVG' || n.tagName === 'I') {
+        const src = (n.getAttribute && (n.getAttribute('src') || n.getAttribute('xlink:href') || n.getAttribute('href') || n.getAttribute('class') || '')) || '';
+        if (src) bits.push(src);
       }
+      count++;
+    }
+    return bits.join(' ');
+  }
+
+  function getDirectSiblingIndex(parent, child) {
+    if (!parent || !child || !parent.children) return -1;
+    const children = parent.children;
+    const len = Number(children.length) || 0;
+    for (let i = 0; i < len; i++) {
+      if (children[i] === child) return i;
+    }
+    return -1;
+  }
+
+  function findFeedbackSummaryRow(postEl, reactionTriggerNodes) {
+    if (!postEl) return null;
+    try {
+      const isValidSummaryContainer = (node) => {
+        if (!node || node === postEl || isInsideNestedArticle(node, postEl)) return false;
+        if (isInsideCommentRegion(node, postEl)) return false;
+        if (node.querySelector && node.querySelector('[role="toolbar"], h2, h3, [data-ad-preview="message"], [data-ad-comet-preview="message"], video')) {
+          return false;
+        }
+        const txt = (getCleanVisibleText(node, { fast: true }) || '').trim();
+        return txt.length > 0 && txt.length < 260;
+      };
+
+      const firstTrigger = reactionTriggerNodes && reactionTriggerNodes[0];
+      if (firstTrigger) {
+        let cur = firstTrigger.parentElement;
+        let best = null;
+        for (let up = 0; up < 6 && cur && cur !== postEl; up++) {
+          if (!isValidSummaryContainer(cur)) break;
+          const buttons = cur.querySelectorAll('[role="button"], [role="link"], button, span[role="button"], a[role="button"], [tabindex="0"]');
+          if (buttons.length >= 2) {
+            best = cur;
+          }
+          cur = cur.parentElement;
+        }
+        if (best) return best;
+      }
+
+      const toolbars = Array.from(postEl.querySelectorAll('[role="toolbar"]')).filter(
+        (tb) => !isInsideNestedArticle(tb, postEl) && !isInsideCommentRegion(tb, postEl)
+      );
+      for (const tb of toolbars) {
+        let cur = tb;
+        for (let up = 0; up < 3 && cur && cur !== postEl; up++) {
+          let prev = cur.previousElementSibling || null;
+          for (let step = 0; step < 3; step++) {
+            if (!prev && cur.parentElement) {
+              const siblings = cur.parentElement.children;
+              const idx = getDirectSiblingIndex(cur.parentElement, cur);
+              if (idx > step && siblings && siblings[idx - 1 - step]) {
+                prev = siblings[idx - 1 - step];
+              }
+            }
+            if (!prev) break;
+            if (!isInsideNestedArticle(prev, postEl) && isValidSummaryContainer(prev)) {
+              const hasControl = Boolean(prev.querySelector('[role="button"], [role="link"], button, [tabindex="0"], img, svg, i'));
+              if (hasControl) return prev;
+            }
+            prev = prev.previousElementSibling || null;
+          }
+          cur = cur.parentElement;
+        }
+      }
+    } catch (_) {
+      // Layout lookup must never abort post/comment extraction
     }
     return null;
   }
@@ -3067,87 +3497,120 @@
     const domBreakdown = {};
     const reactionNodes = [];
 
+    const addBreakdown = (rawType, rawCount) => {
+      const type = normalizeReactionLabel(rawType);
+      const count = String(rawCount || '')
+        .replace(/[^\d.,KMB]/gi, '')
+        .replace(/^[.,]+|[.,]+$/g, '');
+      if (type && count && !domBreakdown[type]) domBreakdown[type] = count;
+    };
+
     const ariaNodes = Array.from(postEl.querySelectorAll('[aria-label], [aria-labelledby]'));
     for (const node of ariaNodes) {
-      if (isInsideNestedArticle(node, postEl)) continue;
-      const aria = (node.getAttribute('aria-label') || resolveAriaLabelledByText(node) || '').trim();
+      if (isInsideNestedArticle(node, postEl) || isInsideCommentRegion(node, postEl)) continue;
+      const aria = getElementAriaText(node);
       if (!aria) continue;
 
-      const rxMatch =
-        aria.match(/\b(Like|Love|Care|Support|Haha|Wow|Sad|Angry)\s*:\s*(\d[\d.,KMB]*)/i) ||
-        aria.match(/(\d[\d.,KMB]*)\s+people\s+(?:who\s+)?reacted\s+with\s+(Like|Love|Care|Support|Haha|Wow|Sad|Angry)/i);
-      if (rxMatch) {
-        const isFirstWordType = /^(?:Like|Love|Care|Support|Haha|Wow|Sad|Angry)$/i.test(rxMatch[1]);
-        const rxType = normalizeReactionLabel(isFirstWordType ? rxMatch[1] : rxMatch[2]);
-        const rxCount = isFirstWordType ? rxMatch[2] : rxMatch[1];
-        if (rxType && rxCount && !domBreakdown[rxType]) domBreakdown[rxType] = rxCount;
-      }
+      const typedMatches = aria.matchAll(/\b(Like|Love|Care|Support|Haha|Wow|Sad|Angry)\s*:\s*(\d[\d.,KMB]*)/gi);
+      for (const m of typedMatches) addBreakdown(m[1], m[2]);
+      const reactedWith = aria.matchAll(/(\d[\d.,KMB]*)\s+people\s+(?:who\s+)?reacted\s+with\s+(Like|Love|Care|Support|Haha|Wow|Sad|Angry)/gi);
+      for (const m of reactedWith) addBreakdown(m[2], m[1]);
 
       if (CONFIG.labels.reactorTriggerAria.test(aria) && !CONFIG.labels.avoidActionText.test(aria)) {
         reactionNodes.push(node);
         if (!label) label = aria;
-        const txt = getCleanVisibleText(node).trim();
+        const txt = getCleanVisibleText(node, { fast: true }).trim();
         if (txt && !totalText && isCompactCountText(txt)) {
           totalText = txt;
         }
+        if (!totalText) {
+          const countInAria = aria.match(/\b(\d[\d.,KMB]*)\b/);
+          if (countInAria && /\b(?:react|reaction|reactions|others?)\b/i.test(aria)) {
+            totalText = countInAria[1];
+          }
+        }
       }
-      if (!commentsCountText && CONFIG.labels.commentCountAria.test(aria)) {
+      if (!commentsCountText && /\bcomments?\b/i.test(aria) && /\d/.test(aria) && !/react|share/i.test(aria)) {
         commentsCountText = aria;
       }
-      if (!sharesCountText && CONFIG.labels.shareCountAria.test(aria)) {
+      if (!sharesCountText && /\bshares?\b/i.test(aria) && /\d/.test(aria) && !/comment|react/i.test(aria)) {
         sharesCountText = aria;
       }
     }
 
     const summaryRow = findFeedbackSummaryRow(postEl, reactionNodes);
     if (summaryRow) {
-      const rowButtons = Array.from(summaryRow.querySelectorAll('[role="button"], [role="link"], span[role="button"], a[role="button"], span, a'));
-      const bareMetrics = [];
-      const hasSummaryReactionSignal =
-        reactionNodes.length > 0 ||
-        Boolean(summaryRow.querySelector('img[alt], svg[aria-label]')) ||
-        Array.from(summaryRow.querySelectorAll('[aria-label]')).some((n) => (n.getAttribute('aria-label') || '').toLowerCase().includes('react')) ||
-        Array.from(summaryRow.querySelectorAll('img')).some((img) => {
-          const alt = (img.getAttribute('alt') || '').trim();
-          return Boolean(normalizeReactionLabel(alt)) || /reaction|emoji/i.test(img.getAttribute('src') || '');
-        });
+      const controlSelector = '[role="button"], [role="link"], button, span[role="button"], a[role="button"], [tabindex="0"]';
+      const rawControls = Array.from(summaryRow.querySelectorAll(controlSelector)).filter((el) => {
+        if (!isElementVisible(el)) return false;
+        if (isInsideNestedArticle(el, postEl)) return false;
+        if (el.closest('[role="toolbar"]') && !summaryRow.contains(el.closest('[role="toolbar"]'))) return false;
+        // Keep only the outermost clickable control to avoid duplicate nested spans.
+        const parentCtrl = el.parentElement && el.parentElement.closest(controlSelector);
+        if (parentCtrl && summaryRow.contains(parentCtrl) && parentCtrl !== el) return false;
+        return true;
+      });
 
-      for (const el of rowButtons) {
-        if (isInsideNestedArticle(el, postEl) || isActionButtonToAvoid(el)) continue;
-        if (el.parentElement && el.parentElement.closest('[role="button"]') && el.getAttribute('role') !== 'button') continue;
-        const txt = getCleanVisibleText(el).trim();
-        const aria = (el.getAttribute('aria-label') || resolveAriaLabelledByText(el) || '').trim();
+      const controls = [];
+      for (const el of rawControls) {
+        const txt = getCleanVisibleText(el, { fast: true }).trim();
+        if (!txt || txt.length > 140) continue;
+        const firstLine = txt.split('\n')[0].trim();
+        if (!/\d/.test(firstLine)) continue;
+        const aria = getElementAriaText(el);
+        const desc = getDescendantAriaSignal(el);
+        const blob = `${firstLine} ${aria} ${desc}`;
+        const textHasComment = /\bcomments?\b/i.test(firstLine);
+        const textHasShare = /\bshares?\b/i.test(firstLine);
+        const ariaHasComment = /\bcomments?\b/i.test(aria) || /\bcomments?\b/i.test(desc);
+        const ariaHasShare = /\bshares?\b/i.test(aria) || /\bshares?\b/i.test(desc);
+        const reactionSignal =
+          /\breact/i.test(blob) ||
+          /\b(?:like|love|care|support|haha|wow|sad|angry)\b/i.test(aria) ||
+          /\b(?:like|love|care|support|haha|wow|sad|angry)\b/i.test(desc) ||
+          /\breactions?\b/i.test(firstLine) ||
+          /\band\s+\d/i.test(firstLine);
 
-        if (!totalText && isCompactCountText(txt)) {
-          const isExplicitRxPhrase = /\band\s+\d[\d.,KMB]*\s+others?\b/i.test(txt) || /^\d[\d.,KMB]*\s+reactions?$/i.test(txt);
-          if (
-            isExplicitRxPhrase ||
-            reactionNodes.some((rn) => rn === el || rn.contains(el) || el.contains(rn) || (rn.parentElement && rn.parentElement.contains(el)))
-          ) {
-            totalText = txt;
-            continue;
-          }
-        }
-        if (!commentsCountText && (/^\d[\d.,KMB]*\s+comments?$/i.test(txt) || CONFIG.labels.commentCountAria.test(aria))) {
-          commentsCountText = txt || aria;
-          continue;
-        }
-        if (!sharesCountText && (/^\d[\d.,KMB]*\s+shares?$/i.test(txt) || CONFIG.labels.shareCountAria.test(aria))) {
-          sharesCountText = txt || aria;
-          continue;
-        }
-        if (/^\d[\d.,KMB]*$/i.test(txt) && txt !== totalText) {
-          bareMetrics.push(txt);
-        }
+        let kind = '';
+        if (textHasComment || (ariaHasComment && !textHasShare && !ariaHasShare)) kind = 'comments';
+        else if (textHasShare || (ariaHasShare && !textHasComment && !ariaHasComment)) kind = 'shares';
+        else if (reactionSignal) kind = 'reactions';
+        else if (/^\d[\d.,KMB]*$/i.test(firstLine)) kind = 'bare';
+
+        controls.push({ el, firstLine, aria, desc, blob, kind });
       }
-      if (!totalText && bareMetrics.length > 0 && hasSummaryReactionSignal) {
-        totalText = bareMetrics.shift();
+
+      const pickFirst = (kind) => controls.find((c) => c.kind === kind);
+      const reactionCtrl = pickFirst('reactions');
+      const commentCtrl = pickFirst('comments');
+      const shareCtrl = pickFirst('shares');
+
+      if (!totalText && reactionCtrl) {
+        totalText = reactionCtrl.firstLine;
       }
-      if (!commentsCountText && bareMetrics.length >= 1 && (totalText || bareMetrics.length >= 2)) {
-        commentsCountText = `${bareMetrics[0]} comments`;
+      if (!commentsCountText && commentCtrl) {
+        commentsCountText = /\bcomments?\b/i.test(commentCtrl.firstLine)
+          ? commentCtrl.firstLine
+          : `${commentCtrl.firstLine} comments`;
       }
-      if (!sharesCountText && bareMetrics.length >= 2) {
-        sharesCountText = `${bareMetrics[1]} shares`;
+      if (!sharesCountText && shareCtrl) {
+        sharesCountText = /\bshares?\b/i.test(shareCtrl.firstLine)
+          ? shareCtrl.firstLine
+          : `${shareCtrl.firstLine} shares`;
+      }
+
+      // Bare numeric controls appear left-to-right as reactions, comments, shares.
+      const bare = controls.filter((c) => c.kind === 'bare');
+      const missingSlots = [];
+      if (!totalText) missingSlots.push('reactions');
+      if (!commentsCountText) missingSlots.push('comments');
+      if (!sharesCountText) missingSlots.push('shares');
+      for (let i = 0; i < bare.length && i < missingSlots.length; i++) {
+        const slot = missingSlots[i];
+        const val = bare[i].firstLine;
+        if (slot === 'reactions' && !totalText) totalText = val;
+        else if (slot === 'comments' && !commentsCountText) commentsCountText = `${val} comments`;
+        else if (slot === 'shares' && !sharesCountText) sharesCountText = `${val} shares`;
       }
     }
 
@@ -3158,7 +3621,7 @@
         const btns = Array.from(tb.querySelectorAll('[role="button"], span'));
         for (const b of btns) {
           if (isActionButtonToAvoid(b)) continue;
-          const txt = getCleanVisibleText(b).trim();
+          const txt = getCleanVisibleText(b, { fast: true }).trim();
           if (isCompactCountText(txt)) {
             totalText = txt;
             break;
@@ -3170,9 +3633,9 @@
 
     const candidates = Array.from(postEl.querySelectorAll('[role="button"], [role="link"], span, a'));
     for (const el of candidates) {
-      if (isInsideNestedArticle(el, postEl)) continue;
-      const txt = getCleanVisibleText(el).trim();
-      if (!txt || txt.length > 80) continue;
+      if (isInsideNestedArticle(el, postEl) || isInsideCommentRegion(el, postEl)) continue;
+      const txt = getCleanVisibleText(el, { fast: true }).trim();
+      if (!txt || txt.length > 90) continue;
       if (!totalText && (/\band\s+\d[\d.,KMB]*\s+others?\b/i.test(txt) || /^\d[\d.,KMB]*\s+reactions?$/i.test(txt)) && !el.closest('[role="toolbar"]')) {
         totalText = txt;
       } else if (!commentsCountText && /^\d[\d.,KMB]*\s+comments?$/i.test(txt)) {
@@ -3185,6 +3648,16 @@
     if (!totalText && label) {
       const m = label.match(/(\d[\d.,KMB]*)/i);
       if (m) totalText = m[1];
+    }
+
+    // If only per-reaction typed labels were available ("Like: 20, Love: 5"), sum them.
+    if (!totalText) {
+      const breakdownValues = Object.values(domBreakdown)
+        .map((v) => parseCompactNumber(String(v)))
+        .filter((n) => typeof n === 'number' && n > 0);
+      if (breakdownValues.length > 0) {
+        totalText = String(breakdownValues.reduce((a, b) => a + b, 0));
+      }
     }
 
     if (!totalText && typeof reactMeta?.reactionCount === 'number' && reactMeta.reactionCount > 0) {
@@ -3213,55 +3686,241 @@
   // ===========================================================================
   // COMMENTS & REPLIES EXTRACTION
   // ===========================================================================
-  function findCommentExpansionTrigger(postEl) {
-    const buttons = Array.from(postEl.querySelectorAll('[role="button"], button, a[role="button"]'));
-    return buttons.find((btn) => {
+  function findCommentExpansionTriggers(postEl, summary) {
+    if (!postEl) return [];
+    const results = [];
+    const seen = new Set();
+    const pushTrigger = (el) => {
+      if (!el || seen.has(el)) return;
+      // Avoid clicking both a wrapper and a descendant of the same control.
+      for (const existing of results) {
+        if (existing === el || existing.contains(el) || el.contains(existing)) return;
+      }
+      seen.add(el);
+      results.push(el);
+    };
+
+    const buttons = Array.from(
+      postEl.querySelectorAll('[role="button"], button, a[role="button"], span[role="button"], [role="link"], [tabindex="0"]')
+    );
+    const baseOk = (btn) => {
+      if (!btn || !btn.isConnected) return false;
       if (isInsideNestedArticle(btn, postEl)) return false;
       if (!isElementVisible(btn)) return false;
-      if (!isSafeNavigationlessButton(btn)) return false;
-      const txt = getCleanVisibleText(btn).trim();
-      const aria = (btn.getAttribute('aria-label') || '').trim();
-      return (
-        CONFIG.labels.commentCountButton.test(txt) ||
-        CONFIG.labels.moreComments.test(txt) ||
-        CONFIG.labels.commentCountAria.test(aria) ||
-        CONFIG.labels.moreComments.test(aria)
-      );
-    });
+      if (getNavigatingAnchor(btn)) return false;
+      if (btn.closest('[contenteditable="true"]')) return false;
+      return true;
+    };
+    const readLabel = (btn) => {
+      const own = (btn.getAttribute('aria-label') || btn.getAttribute('title') || resolveAriaLabelledByText(btn) || '').trim();
+      if (own) return own;
+      const inner = btn.querySelector('[aria-label], [title]');
+      return inner ? (inner.getAttribute('aria-label') || inner.getAttribute('title') || '').trim() : '';
+    };
+    const readSignal = (btn) => {
+      const selfClass = (btn.getAttribute('class') || '').slice(0, 200);
+      return `${readLabel(btn)} ${selfClass} ${getDescendantAriaSignal(btn)}`.trim();
+    };
+    const looksShare = (blob) => /\b(?:share|shares|send|sent)\b/i.test(blob);
+    const looksReaction = (blob) => /\b(?:react|reaction|reactions|reacted|like|love|care|support|haha|wow|sad|angry)\b/i.test(blob);
+    const looksComment = (blob) => /\b(?:comment|comments)\b/i.test(blob);
+
+    const commentCountDigits =
+      summary && typeof summary.commentCountNumeric === 'number' && summary.commentCountNumeric > 0
+        ? String(summary.commentCountNumeric)
+        : '';
+    const compactDigits = (str) => {
+      const m = String(str || '').match(/\d[\d.,]*/);
+      return m ? m[0].replace(/[.,]/g, '') : '';
+    };
+
+    try {
+      // 1. Explicit comment count or "View ... comments" controls.
+      for (const btn of buttons) {
+        const rawHint = `${btn.textContent || ''} ${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''}`;
+        if (!/comment/i.test(rawHint) && !btn.hasAttribute('aria-labelledby')) continue;
+        if (!baseOk(btn) || !isSafeNavigationlessButton(btn)) continue;
+        const txt = getCleanVisibleText(btn, { fast: true }).trim();
+        const firstLine = txt.split('\n')[0].trim();
+        const aria = readLabel(btn);
+        if (
+          CONFIG.labels.commentCountButton.test(firstLine) ||
+          CONFIG.labels.moreComments.test(firstLine) ||
+          CONFIG.labels.moreComments.test(txt) ||
+          CONFIG.labels.commentCountAria.test(aria) ||
+          CONFIG.labels.moreComments.test(aria) ||
+          (/\bcomments?\b/i.test(aria) && /\d/.test(aria) && !/react|share/i.test(aria))
+        ) {
+          pushTrigger(btn);
+        }
+      }
+
+      // 2. Numeric count pills, including the new UI where the visible text is just "91"
+      //    and the meaning lives in aria-label, a nested icon, class names, or the metric order.
+      const scoredNumeric = [];
+      for (const btn of buttons) {
+        const rawNum = (btn.textContent || '').trim();
+        if (!/\d/.test(rawNum)) continue;
+        if (!baseOk(btn) || !isSafeNavigationlessButton(btn)) continue;
+        const txt = getCleanVisibleText(btn, { fast: true }).trim();
+        if (!/^\d[\d.,KMB]*$/.test(txt)) continue;
+        const aria = readLabel(btn);
+        const blob = readSignal(btn);
+        if ((looksShare(blob) || looksReaction(blob)) && !looksComment(blob)) continue;
+        let score = 0;
+        if (looksComment(blob)) score += 5;
+        if (looksShare(blob)) score -= 6;
+        if (looksReaction(blob) && !looksComment(blob)) score -= 5;
+        if (commentCountDigits && compactDigits(txt) === commentCountDigits && compactDigits(commentCountDigits) === commentCountDigits) {
+          score += 4;
+        }
+        if (summary && summary.commentCountNumeric === parseCompactNumber(txt)) score += 4;
+        if (score > 0) scoredNumeric.push({ btn, score });
+      }
+      scoredNumeric.sort((a, b) => b.score - a.score);
+      for (const item of scoredNumeric) pushTrigger(item.btn);
+
+      // 3. Structural fallback: in the feedback summary row the numeric metrics are ordered
+      //    [reactions, comments, shares]. Never guess Share or reaction counts as comments.
+      try {
+        const row = findFeedbackSummaryRow(postEl, []);
+        if (row) {
+          const controlSelector = '[role="button"], [role="link"], button, span[role="button"], a[role="button"], [tabindex="0"]';
+          const rowNumeric = Array.from(row.querySelectorAll(controlSelector)).filter((btn) => {
+            if (!/\d/.test((btn.textContent || '').trim())) return false;
+            if (!baseOk(btn) || !isSafeNavigationlessButton(btn)) return false;
+            if (!/^\d[\d.,KMB]*$/.test(getCleanVisibleText(btn, { fast: true }).trim())) return false;
+            const parentCtrl = btn.parentElement && btn.parentElement.closest(controlSelector);
+            if (parentCtrl && row.contains(parentCtrl) && parentCtrl !== btn) return false;
+            const blob = readSignal(btn);
+            if (looksShare(blob)) return false;
+            return true;
+          });
+          // Deduplicate nested controls while preserving order.
+          const uniqueRowNumeric = [];
+          for (const b of rowNumeric) {
+            if (!uniqueRowNumeric.some((u) => u === b || u.contains(b) || b.contains(u))) uniqueRowNumeric.push(b);
+          }
+          const explicitlyComments = uniqueRowNumeric.filter((b) => looksComment(readSignal(b)));
+          if (explicitlyComments.length > 0) {
+            pushTrigger(explicitlyComments[0]);
+          } else if (commentCountDigits) {
+            const exact = uniqueRowNumeric.find((b) => compactDigits(getCleanVisibleText(b).trim()) === commentCountDigits);
+            if (exact) pushTrigger(exact);
+          }
+          const hasCommentSignal =
+            uniqueRowNumeric.length >= 3 ||
+            Boolean(summary && ((summary.commentCountNumeric || 0) > 0 || summary.commentsCountText));
+          if (uniqueRowNumeric.length >= 3 && hasCommentSignal) {
+            pushTrigger(uniqueRowNumeric[1]);
+          } else if (uniqueRowNumeric.length === 2 && hasCommentSignal) {
+            const firstBlob = readSignal(uniqueRowNumeric[0]);
+            const secondBlob = readSignal(uniqueRowNumeric[1]);
+            const firstIsReaction = looksReaction(firstBlob) || !looksComment(firstBlob);
+            if (firstIsReaction && !looksReaction(secondBlob)) pushTrigger(uniqueRowNumeric[1]);
+            else if (looksComment(secondBlob)) pushTrigger(uniqueRowNumeric[1]);
+          } else if (uniqueRowNumeric.length === 1 && hasCommentSignal) {
+            const onlyBlob = readSignal(uniqueRowNumeric[0]);
+            if (looksComment(onlyBlob) || (commentCountDigits && compactDigits(getCleanVisibleText(uniqueRowNumeric[0]).trim()) === commentCountDigits)) {
+              pushTrigger(uniqueRowNumeric[0]);
+            }
+          }
+        }
+      } catch (_) {
+        // Ignore layout lookup errors and fall through to the Comment action button.
+      }
+
+      // 4. Fallback: the "Comment" action button in the post toolbar opens/loads comments.
+      for (const btn of buttons) {
+        const rawHint = `${btn.textContent || ''} ${btn.getAttribute('aria-label') || ''}`;
+        if (!/comment/i.test(rawHint)) continue;
+        if (!baseOk(btn)) continue;
+        const txt = getCleanVisibleText(btn, { fast: true }).trim();
+        const aria = readLabel(btn);
+        if (/^(?:comment|comments)$/i.test(txt) || /^(?:comment|write a comment|leave a comment|view comments?)$/i.test(aria)) {
+          pushTrigger(btn);
+        }
+      }
+    } catch (_) {
+      // Never let trigger discovery throw and abort a post.
+    }
+
+    return results;
+  }
+
+  function findCommentExpansionTrigger(postEl, summary) {
+    try {
+      return findCommentExpansionTriggers(postEl, summary)[0] || null;
+    } catch (_) {
+      return null;
+    }
   }
 
   async function switchCommentsFilterToAll(scopeEl) {
     if (!CONFIG.switchCommentsToAll || !scopeEl) return;
 
-    const filterBtn = Array.from(scopeEl.querySelectorAll('[role="button"], button')).find((btn) => {
+    const findFilterText = (el) => {
+      const txt = getCleanVisibleText(el, { fast: true }).trim().split('\n')[0].trim();
+      const aria = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+      if (CONFIG.labels.commentFilterButton.test(txt)) return txt;
+      if (/comment/i.test(aria) && /(?:filter|sort|relevant|newest|all comments)/i.test(aria)) return aria;
+      return '';
+    };
+
+    const filterBtn = Array.from(
+      scopeEl.querySelectorAll('[role="button"], button, [role="combobox"], [role="tab"], [aria-haspopup]')
+    ).find((btn) => {
+      const rawHint = `${btn.textContent || ''} ${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''}`;
+      if (!/(?:relevant|newest|top comments|all comments|sort|filter)/i.test(rawHint)) return false;
       if (!isElementVisible(btn)) return false;
       if (!isSafeNavigationlessButton(btn)) return false;
-      const txt = getCleanVisibleText(btn).trim();
-      return CONFIG.labels.commentFilterButton.test(txt);
+      return Boolean(findFilterText(btn));
     });
 
     if (!filterBtn) return;
+    const currentFilter = findFilterText(filterBtn);
+    if (CONFIG.labels.allCommentsMenuItem.test(currentFilter)) return;
     await safeClick(filterBtn);
     await cancellableSleep(scaledMs(450));
 
     const allCommentsItem = await waitForCondition(
       () => {
         const items = Array.from(
-          document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], [role="menu"] [role="button"]')
+          document.querySelectorAll(
+            '[role="menuitem"], [role="menuitemradio"], [role="option"], [role="radio"], [role="menu"] [role="button"], [role="listbox"] [role="button"], [role="menu"] [role="link"], [role="listbox"] [role="link"], [role="dialog"] [role="button"], [role="dialog"] [role="menuitem"]'
+          )
         );
-        return items.find((item) => {
-          if (!isElementVisible(item)) return false;
-          const txt = getCleanVisibleText(item).trim();
-          return CONFIG.labels.allCommentsMenuItem.test(txt);
-        });
+        for (const item of items) {
+          if (item === filterBtn) continue;
+          const rawHint = `${item.textContent || ''} ${item.getAttribute('aria-label') || ''}`.trim();
+          if (!/^all(?:\s+comments)?\b|\ball\s+comments\b/i.test(rawHint)) continue;
+          if (!isElementVisible(item)) continue;
+          const txt = getCleanVisibleText(item, { fast: true }).trim();
+          const firstLine = txt.split('\n')[0].trim();
+          const aria = (item.getAttribute('aria-label') || '').trim();
+          if (
+            CONFIG.labels.allCommentsMenuItem.test(firstLine) ||
+            CONFIG.labels.allCommentsMenuItem.test(txt) ||
+            CONFIG.labels.allCommentsMenuItem.test(aria)
+          ) {
+            return item;
+          }
+        }
+        return null;
       },
-      { timeoutMs: scaledMs(2500), intervalMs: 150 }
+      { timeoutMs: scaledMs(3000), intervalMs: 120 }
     );
 
     if (allCommentsItem) {
-      await safeClick(allCommentsItem, { allowActionButton: true });
-      await cancellableSleep(scaledMs(500));
+      await safeClick(allCommentsItem, { allowActionButton: true, usePointerSequence: true });
+      await cancellableSleep(scaledMs(600));
       await waitForNetworkSettled(scopeEl, scaledMs(12000));
+      const scopeLooksDialog =
+        scopeEl.getAttribute &&
+        (scopeEl.getAttribute('role') === 'dialog' || scopeEl.getAttribute('aria-modal') === 'true');
+      if (!scopeLooksDialog) {
+        await waitForNetworkSettled(document.body, scaledMs(4000));
+      }
     } else {
       try {
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
@@ -3272,72 +3931,272 @@
     }
   }
 
-  async function expandCommentsInScope(scopeEl, isDialog, initialTrigger) {
-    const clickedButtons = new WeakSet();
-    if (initialTrigger) clickedButtons.add(initialTrigger);
+  function findCommentScrollContainer(scopeEl) {
+    if (!scopeEl) return null;
+    const candidates = [scopeEl, ...scopeEl.querySelectorAll('div, ul')];
+    let bestCommentScroller = null;
+    let bestCommentOverflow = 0;
+
+    for (const el of candidates) {
+      // Cheap rejection first: avoid computed-style/visibility work for the
+      // thousands of non-scrolling divs inside a comment dialog.
+      const diff = (el.scrollHeight || 0) - (el.clientHeight || 0);
+      if (diff <= 5) continue;
+      if (el.closest && el.closest('[role="tablist"], [role="tab"]')) continue;
+      const overflowY = getComputedStyleSafe(el).overflowY || '';
+      if (overflowY === 'hidden' || overflowY === 'clip') continue;
+      if (overflowY !== 'auto' && overflowY !== 'scroll' && overflowY !== 'overlay' && !TEST_MODE) continue;
+      if (!isElementVisible(el)) continue;
+      const hasCommentContent = Boolean(
+        el.querySelector('[role="article"], [aria-label^="Comment by"], [aria-label^="Reply by"], [contenteditable="true"]')
+      );
+      if (hasCommentContent) {
+        if (diff > bestCommentOverflow) {
+          bestCommentOverflow = diff;
+          bestCommentScroller = el;
+        }
+      }
+    }
+    return bestCommentScroller || findScrollableContainer(scopeEl, 5);
+  }
+
+  function countCommentsInScope(scopeEl, rootPostEl) {
+    if (!scopeEl) return 0;
+    const mainArt = rootPostEl ? getMainPostArticle(rootPostEl) : null;
+    let count = 0;
+    const arts = scopeEl.querySelectorAll('[role="article"]');
+    for (const a of arts) {
+      if (a === rootPostEl || a === mainArt) continue;
+      if (rootPostEl ? isCommentLikeArticle(a, rootPostEl) : isCommentLikeArticle(a, null) || /^(?:comment|reply)\b/i.test(a.getAttribute('aria-label') || '')) {
+        count++;
+      }
+    }
+    if (count === 0) {
+      count = scopeEl.querySelectorAll('[aria-label^="Comment by"], [aria-label^="Reply by"], [aria-label^="comment by"], [aria-label^="reply by"]').length;
+    }
+    return count;
+  }
+
+  async function expandCommentsInScope(scopeEl, isDialog, initialTrigger, rootPostEl) {
+    const seeMoreClicked = new WeakSet();
+    const clickHistory = new WeakMap();
+    const summaryRowEl = rootPostEl ? findFeedbackSummaryRow(rootPostEl, []) : null;
     let clicks = 0;
     let stagnantRounds = 0;
+    let stagnantScrolls = 0;
+    let emptySpinnerChecks = 0;
+    let harvestedComments = [];
+    let lastHarvestSig = '';
+    let cachedDialogScroller = null;
+
+    const contentSignature = () => {
+      const arts = scopeEl.querySelectorAll('[role="article"]').length;
+      const labeled = scopeEl.querySelectorAll('[aria-label^="Comment by"], [aria-label^="Reply by"], [aria-label^="comment by"], [aria-label^="reply by"]').length;
+      const imgs = scopeEl.getElementsByTagName ? scopeEl.getElementsByTagName('img').length : 0;
+      const len = (scopeEl.textContent || '').length;
+      return `${arts}:${labeled}:${imgs}:${len}`;
+    };
+
+    const harvestNow = (force) => {
+      try {
+        const sig = contentSignature();
+        // Re-parsing the entire comment tree every scroll/click is expensive and
+        // redundant when nothing in the DOM changed.
+        if (!force && sig === lastHarvestSig) return;
+        lastHarvestSig = sig;
+        const snapshot = extractCommentsTree(scopeEl, rootPostEl);
+        if (snapshot.length > 0) {
+          harvestedComments = mergeCommentLists(harvestedComments, snapshot);
+        }
+      } catch (_) { }
+    };
+
+    harvestNow(true);
 
     while (clicks < CONFIG.maxCommentExpandClicksPerPost && !state.stopped) {
       await waitWhilePaused();
       if (state.stopped) break;
 
-      const buttons = Array.from(scopeEl.querySelectorAll('[role="button"], button'));
+      const buttons = Array.from(scopeEl.querySelectorAll('[role="button"], button, [role="link"], [tabindex="0"]'));
       const nextBtn = buttons.find((btn) => {
-        if (clickedButtons.has(btn)) return false;
+        // Cheap prefilter before visibility/layout and recursive text walks.
+        const rawHint = `${btn.textContent || ''} ${btn.getAttribute('aria-label') || ''}`;
+        if (!/(?:comment|repl|see more|show more|view|load)/i.test(rawHint)) return false;
         if (!isElementVisible(btn)) return false;
         if (!isSafeNavigationlessButton(btn)) return false;
+        if (!isDialog && summaryRowEl && summaryRowEl.contains(btn)) return false;
+        if (!isDialog && btn === initialTrigger && btn.closest('[role="toolbar"]')) return false;
 
-        const txt = getCleanVisibleText(btn).trim();
+        const txt = getCleanVisibleText(btn, { fast: true }).trim();
+        const firstLine = txt.split('\n')[0].trim();
         const aria = (btn.getAttribute('aria-label') || '').trim();
-        const candidateStr = txt || aria;
-        if (!candidateStr || candidateStr.length > 90) return false;
+        const candidateStr = firstLine || txt || aria;
+        if (!candidateStr || candidateStr.length > 110) return false;
 
-        if (CONFIG.labels.moreComments.test(txt) || CONFIG.labels.moreComments.test(aria)) return true;
-        if (CONFIG.fetchCommentReplies && (CONFIG.labels.moreReplies.test(txt) || CONFIG.labels.moreReplies.test(aria))) return true;
-        if (CONFIG.expandSeeMore && CONFIG.labels.seeMore.test(txt)) {
-          return Boolean(btn.closest('[role="article"]'));
+        const isSeeMore = CONFIG.expandSeeMore && CONFIG.labels.seeMore.test(firstLine) &&
+          Boolean(btn.closest('[role="article"], [aria-label^="Comment by"], [aria-label^="Reply by"]'));
+
+        if (isSeeMore) {
+          return !seeMoreClicked.has(btn);
         }
-        return false;
+
+        const isMoreComments =
+          CONFIG.labels.moreComments.test(firstLine) ||
+          CONFIG.labels.moreComments.test(txt) ||
+          CONFIG.labels.moreComments.test(aria);
+        const isMoreReplies =
+          CONFIG.fetchCommentReplies &&
+          (CONFIG.labels.moreReplies.test(firstLine) ||
+            CONFIG.labels.moreReplies.test(txt) ||
+            CONFIG.labels.moreReplies.test(aria));
+
+        if (!isMoreComments && !isMoreReplies) return false;
+
+        const hist = clickHistory.get(btn);
+        if (hist && hist.stagnantCount >= 2 && hist.lastLabel === candidateStr) {
+          return false;
+        }
+        return true;
       });
 
       if (nextBtn) {
-        clickedButtons.add(nextBtn);
+        const btnLabel = (getCleanVisibleText(nextBtn, { fast: true }).trim().split('\n')[0] || nextBtn.getAttribute('aria-label') || '').trim();
+        if (CONFIG.labels.seeMore.test(btnLabel) && nextBtn.closest('[role="article"], [aria-label^="Comment by"], [aria-label^="Reply by"]')) {
+          seeMoreClicked.add(nextBtn);
+        }
         clicks++;
-        const beforeArticles = scopeEl.querySelectorAll('[role="article"]').length;
-        const beforeLen = (scopeEl.textContent || '').length;
+        const beforeSig = contentSignature();
 
-        await safeClick(nextBtn);
+        await safeClick(nextBtn, { allowActionButton: true, usePointerSequence: true });
         await cancellableSleep(scaledMs(CONFIG.actionDelayMs));
+        await waitForCondition(() => contentSignature() !== beforeSig, {
+          timeoutMs: scaledMs(3500),
+          intervalMs: 120,
+        });
         await waitForNetworkSettled(scopeEl, scaledMs(15000));
+        if (!isDialog) {
+          await waitForNetworkSettled(document.body, scaledMs(3000));
+        }
+        harvestNow();
 
-        const afterArticles = scopeEl.querySelectorAll('[role="article"]').length;
-        const afterLen = (scopeEl.textContent || '').length;
-        if (afterArticles === beforeArticles && afterLen === beforeLen) {
+        const afterSig = contentSignature();
+        const prevHist = clickHistory.get(nextBtn) || { lastLabel: '', stagnantCount: 0 };
+        if (afterSig === beforeSig) {
+          clickHistory.set(nextBtn, { lastLabel: btnLabel, stagnantCount: prevHist.stagnantCount + 1 });
           stagnantRounds++;
-          if (stagnantRounds >= 4) break;
+          if (stagnantRounds >= 3) break;
         } else {
+          clickHistory.set(nextBtn, { lastLabel: btnLabel, stagnantCount: 0 });
           stagnantRounds = 0;
+          stagnantScrolls = 0;
+          emptySpinnerChecks = 0;
         }
         continue;
       }
 
       if (isDialog) {
-        const dialogScroller = findScrollableContainer(scopeEl, 5);
-        if (dialogScroller) {
-          const prevTop = dialogScroller.scrollTop;
-          const maxTop = dialogScroller.scrollHeight - dialogScroller.clientHeight;
-          if (prevTop < maxTop - 10) {
-            dialogScroller.scrollTop = Math.min(maxTop, prevTop + Math.max(400, dialogScroller.clientHeight * 0.8));
-            await cancellableSleep(scaledMs(700));
-            await waitForNetworkSettled(scopeEl, scaledMs(12000));
+        const dialogScroller = cachedDialogScroller && cachedDialogScroller.isConnected
+          ? cachedDialogScroller
+          : (cachedDialogScroller = findCommentScrollContainer(scopeEl));
+        if (!dialogScroller) {
+          // Some dialogs use document scrolling; avoid scanning the whole body DOM.
+          const docScroller = document.scrollingElement || document.documentElement;
+          const fallbackScroller =
+            docScroller && (docScroller.scrollHeight || 0) - (docScroller.clientHeight || 0) > 20 ? docScroller : null;
+          if (fallbackScroller) {
+            const before = contentSignature();
+            const prevTop = fallbackScroller.scrollTop;
+            const prevHeight = fallbackScroller.scrollHeight;
+            fallbackScroller.scrollTop = Math.min(prevHeight, prevTop + Math.max(400, fallbackScroller.clientHeight * 0.85));
+            try { fallbackScroller.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (_) { }
+            try { document.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (_) { }
+            await cancellableSleep(scaledMs(350));
+            await waitForNetworkSettled(scopeEl, scaledMs(5000));
+            harvestNow();
+            if (contentSignature() !== before || fallbackScroller.scrollHeight > prevHeight + 20) {
+              stagnantScrolls = 0;
+              continue;
+            }
+          }
+          if ((isSpinnerVisible(scopeEl) || state.activeGraphqlRequests > 0) && emptySpinnerChecks < 4) {
+            emptySpinnerChecks++;
+            await waitForNetworkSettled(scopeEl, scaledMs(6000));
+            harvestNow();
             continue;
           }
+          // Last attempt: fire scroll events on the dialog itself for lazy loaders
+          // that listen on the dialog/document rather than an inner overflow node.
+          const beforeSig = contentSignature();
+          try {
+            scopeEl.dispatchEvent(new Event('scroll', { bubbles: true }));
+            document.dispatchEvent(new Event('scroll', { bubbles: true }));
+            scopeEl.scrollTop = (scopeEl.scrollHeight || 0);
+          } catch (_) { }
+          await cancellableSleep(scaledMs(350));
+          await waitForNetworkSettled(scopeEl, scaledMs(4000));
+          harvestNow();
+          if (contentSignature() !== beforeSig && emptySpinnerChecks < 4) {
+            emptySpinnerChecks++;
+            continue;
+          }
+          break;
         }
+        const beforeSig = contentSignature();
+        const prevTop = dialogScroller.scrollTop;
+        const prevHeight = dialogScroller.scrollHeight;
+        const maxTop = Math.max(0, prevHeight - dialogScroller.clientHeight);
+
+        if (prevTop < maxTop - 10) {
+          dialogScroller.scrollTop = Math.min(maxTop, prevTop + Math.max(400, dialogScroller.clientHeight * 0.85));
+        } else {
+          // At the bottom: nudge to wake lazy loading, then jump to the end.
+          dialogScroller.scrollTop = Math.max(0, maxTop - 400);
+          await cancellableSleep(scaledMs(150));
+          dialogScroller.scrollTop = dialogScroller.scrollHeight;
+        }
+        if (typeof dialogScroller.dispatchEvent === 'function') {
+          try {
+            dialogScroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+          } catch (_) {
+            // Ignore
+          }
+        }
+        const commentEls = dialogScroller.querySelectorAll('[role="article"], [aria-label^="Comment by"], [aria-label^="Reply by"]');
+        const lastCommentEl = commentEls[commentEls.length - 1];
+        if (lastCommentEl && typeof lastCommentEl.scrollIntoView === 'function') {
+          try {
+            lastCommentEl.scrollIntoView({ behavior: 'auto', block: 'end' });
+          } catch (_) { }
+        }
+        await cancellableSleep(scaledMs(400));
+        await waitForCondition(
+          () => contentSignature() !== beforeSig || dialogScroller.scrollHeight > prevHeight + 20,
+          { timeoutMs: scaledMs(2600), intervalMs: 150 }
+        );
+        await waitForNetworkSettled(scopeEl, scaledMs(6000));
+        harvestNow();
+        if (contentSignature() === beforeSig && dialogScroller.scrollHeight <= prevHeight + 20) {
+          stagnantScrolls++;
+          if (stagnantScrolls >= 3) break;
+        } else {
+          stagnantScrolls = 0;
+          stagnantRounds = 0;
+        }
+        continue;
+      }
+
+      if ((isSpinnerVisible(scopeEl) || state.activeGraphqlRequests > 0) && emptySpinnerChecks < 4) {
+        emptySpinnerChecks++;
+        await waitForNetworkSettled(scopeEl, scaledMs(6000));
+        harvestNow();
+        continue;
       }
 
       break;
     }
+
+    harvestNow();
+    return harvestedComments;
   }
 
   function parseSingleCommentArticle(commentEl) {
@@ -3347,64 +4206,161 @@
     let commentUrl = '';
     let reactionsCountText = '';
 
-    const links = Array.from(commentEl.querySelectorAll('a[href]')).filter(
-      (a) => a.closest('[role="article"]') === commentEl
-    );
+    const selfAria = (commentEl.getAttribute('aria-label') || '').trim();
+    const isReply = /^reply\b/i.test(selfAria);
+
+    const belongsToComment = (node) => {
+      let cur = node;
+      while (cur && cur !== commentEl) {
+        if (cur !== node && cur.getAttribute) {
+          const aria = (cur.getAttribute('aria-label') || '').trim();
+          if (/^(?:comment|reply)\b/i.test(aria) || cur.getAttribute('role') === 'article') return false;
+        }
+        cur = cur.parentElement;
+      }
+      return cur === commentEl;
+    };
+
+    const links = Array.from(commentEl.querySelectorAll('a[href], [role="link"]')).filter(belongsToComment);
+
+    // Prefer an explicit permalink/comment link for the timestamp.
+    for (const a of links) {
+      const rawHref = a.getAttribute('href') || '';
+      const norm = rawHref ? normalizeFacebookUrl(rawHref) : '';
+      const txt = getCleanVisibleText(a, { fast: true }).trim();
+      const aria = (a.getAttribute('aria-label') || '').trim();
+      if (!timestamp && (TIMESTAMP_REGEX.test(txt) || TIMESTAMP_REGEX.test(aria) || /[?&](?:comment_id|reply_comment_id)=/i.test(norm)) && norm && /[?&](?:comment_id|reply_comment_id)=/i.test(norm)) {
+        timestamp = txt || aria;
+        commentUrl = norm;
+      }
+    }
 
     for (const a of links) {
-      const norm = normalizeFacebookUrl(a.getAttribute('href') || '');
-      const txt = getCleanVisibleText(a).trim();
+      const rawHref = a.getAttribute('href') || '';
+      const norm = rawHref ? normalizeFacebookUrl(rawHref) : '';
+      const txt = getCleanVisibleText(a, { fast: true }).trim();
       const aria = (a.getAttribute('aria-label') || '').trim();
+      if (!txt) continue;
 
-      if (!authorName && txt && !TIMESTAMP_REGEX.test(txt) && !/comment_id=.*[&]reply|story_fbid=.*comment_id=/i.test(norm)) {
+      if (!authorName && !TIMESTAMP_REGEX.test(txt) && !TIMESTAMP_REGEX.test(aria) && !/[?&](?:comment_id|reply_comment_id)=/i.test(norm)) {
         authorName = txt;
-        authorUrl = norm;
-      } else if (!timestamp && (TIMESTAMP_REGEX.test(txt) || /[?&](?:comment_id|reply_comment_id)=/i.test(norm))) {
+        authorUrl = norm || '';
+        continue;
+      }
+      if (!timestamp && (TIMESTAMP_REGEX.test(txt) || TIMESTAMP_REGEX.test(aria) || /[?&](?:comment_id|reply_comment_id)=/i.test(norm))) {
         timestamp = txt || aria;
         if (norm) commentUrl = norm;
       }
     }
 
+    if (!authorName) {
+      const ariaMatch = selfAria.match(
+        /^(?:comment|reply)\s+by\s+(.+?)(?:\s+(?:\d+\s*(?:s|m|h|d|w|mo|y|sec|secs|min|mins|second|seconds|hour|hours|day|days|week|weeks|month|months|year|years)(?:\s+ago)?|just now|yesterday\b.*|on\s+|at\s+)|$)/i
+      );
+      if (ariaMatch && ariaMatch[1]) {
+        authorName = ariaMatch[1].trim();
+      }
+    }
+    if (!timestamp && selfAria) {
+      const ariaTime = selfAria.match(
+        /\b(just now|yesterday\b[^,;]*|\d+\s*(?:s|m|h|d|w|mo|y|sec|secs|min|mins|second|seconds|hour|hours|day|days|week|weeks|month|months|year|years)(?:\s+ago)?)\b/i
+      );
+      if (ariaTime && ariaTime[1]) timestamp = ariaTime[1].trim();
+    }
+    if (!authorUrl) {
+      const authorLink = links.find((a) => {
+        const n = normalizeFacebookUrl(a.getAttribute('href') || '');
+        return n && getCleanVisibleText(a, { fast: true }).trim() === authorName;
+      });
+      if (authorLink) authorUrl = normalizeFacebookUrl(authorLink.getAttribute('href') || '');
+    }
+
     const textParts = [];
     const seen = new Set();
-    const textNodes = Array.from(commentEl.querySelectorAll('div[dir="auto"], span[dir="auto"]')).filter(
-      (n) => n.closest('[role="article"]') === commentEl
-    );
-
-    for (const n of textNodes) {
-      if (n.closest('a[href]') && getCleanVisibleText(n).trim() === authorName) continue;
-      if (n.parentElement && n.parentElement.closest('div[dir="auto"], span[dir="auto"]')) continue;
-      const t = getCleanVisibleText(n).trim();
-      if (!t || t === authorName || t === timestamp || CONFIG.labels.avoidActionText.test(t)) continue;
+    const skipTextNode = (n) => {
+      if (!belongsToComment(n)) return true;
+      if (n.closest('[role="button"], button, [role="toolbar"], a[href], [role="link"]')) return true;
+      if (n.closest('[contenteditable="true"]')) return true;
+      return false;
+    };
+    const acceptText = (raw) => {
+      const t = (raw || '').trim();
+      if (!t) return;
+      if (t === authorName || t === timestamp) return;
+      if (CONFIG.labels.avoidActionText.test(t)) return;
+      if (/^(?:like|reply|share|see more|view more|hide|report|edited)$/i.test(t)) return;
+      if (/^\d[\d.,KMB]*$/.test(t) && reactionsCountText && t === reactionsCountText) return;
+      if (/\b(?:reply|replies)\b/i.test(t) && /^view\s+\d/i.test(t)) return;
       if (!seen.has(t)) {
         seen.add(t);
         textParts.push(t);
       }
+    };
+
+    const textNodes = Array.from(commentEl.querySelectorAll('div[dir="auto"], span[dir="auto"]')).filter((n) => !skipTextNode(n));
+    for (const n of textNodes) {
+      if (n.parentElement && n.parentElement.closest('div[dir="auto"], span[dir="auto"]')) continue;
+      acceptText(getCleanVisibleText(n, { fast: true }).trim());
     }
 
-    const ariaButtons = Array.from(commentEl.querySelectorAll('[aria-label], [role="button"]')).filter(
-      (el) => el.closest('[role="article"]') === commentEl
-    );
+    if (textParts.length === 0) {
+      // Fallback for markup without dir="auto": use leaf-ish text containers.
+      const fallbackNodes = Array.from(commentEl.querySelectorAll('div, span')).filter((n) => {
+        if (skipTextNode(n)) return false;
+        if (n.querySelector('div, span[dir="auto"], div[dir="auto"]')) return false;
+        return true;
+      });
+      for (const n of fallbackNodes) acceptText(getCleanVisibleText(n, { fast: true }).trim());
+    }
+
+    const ariaButtons = Array.from(commentEl.querySelectorAll('[aria-label], [role="button"]')).filter(belongsToComment);
     for (const b of ariaButtons) {
+      if (b.closest('[contenteditable="true"]')) continue;
       const aria = (b.getAttribute('aria-label') || '').trim();
       if (/^comment by\b|^reply by\b/i.test(aria)) continue;
-      const txt = getCleanVisibleText(b).trim();
-      if (/^\d[\d.,KMB]*$/.test(txt) || /reaction|reacted|\b(?:like|love|care|support|haha|wow|sad|angry)\b/i.test(aria)) {
+      const txt = getCleanVisibleText(b, { fast: true }).trim();
+      const hasReactionWord = /(?:^|\b)(?:reaction|reactions|reacted|like|love|care|support|haha|wow|sad|angry)/i.test(aria);
+      const ariaHasNumber = /\b\d[\d.,KMB]*\b/i.test(aria);
+      const looksLikeReactionCount =
+        /^\d[\d.,KMB]*$/.test(txt) ||
+        (hasReactionWord && ariaHasNumber) ||
+        /\bpeople\s+(?:who\s+)?reacted\b/i.test(aria);
+      if (looksLikeReactionCount) {
         reactionsCountText = txt || (aria.match(/(\d[\d.,KMB]*)/) || [])[1] || aria;
         break;
       }
     }
 
     const mediaUrls = [];
-    const imgs = Array.from(commentEl.querySelectorAll('img')).filter(
-      (img) => img.closest('[role="article"]') === commentEl
-    );
+    const imgs = Array.from(commentEl.querySelectorAll('img')).filter(belongsToComment);
     for (const img of imgs) {
+      if (img.closest('h2, h3, h4, [role="button"], button')) continue;
       const src = img.getAttribute('src') || img.src || '';
       if (!src || isSmallAvatarUrl(src)) continue;
       const w = img.naturalWidth || img.width || parseInt(img.getAttribute('width') || '0', 10) || 0;
-      if (w > 0 && w <= 42) continue;
+      if (w > 0 && w <= 48) continue;
+      const imgLink = img.closest('a[href]');
+      if (imgLink) {
+        const linkHref = normalizeFacebookUrl(imgLink.getAttribute('href') || '');
+        const linkTxt = getCleanVisibleText(imgLink, { fast: true }).trim();
+        if (
+          !linkHref ||
+          /profile\.php|\/people\/|\/friends|\/followers/i.test(linkHref) ||
+          (authorUrl && linkHref === authorUrl) ||
+          (authorName && linkTxt === authorName)
+        ) {
+          continue;
+        }
+      }
       if (!mediaUrls.includes(src)) mediaUrls.push(src);
+    }
+
+    if (!timestamp) {
+      const timeNode = Array.from(commentEl.querySelectorAll('[aria-label], [title], time, abbr')).find(belongsToComment);
+      if (timeNode) {
+        const t = (timeNode.getAttribute('aria-label') || timeNode.getAttribute('title') || getCleanVisibleText(timeNode) || '').trim();
+        if (t && (TIMESTAMP_REGEX.test(t) || /\b(?:ago|at|on)\b/i.test(t))) timestamp = t;
+      }
     }
 
     return {
@@ -3416,87 +4372,257 @@
       reactionsCountText,
       mediaUrls,
       replies: [],
+      _isReply: isReply || /^reply\b/i.test(selfAria),
     };
   }
 
   function extractCommentsTree(scopeEl, rootPostEl) {
     const mainArt = rootPostEl ? getMainPostArticle(rootPostEl) : null;
     const sharedRoot = rootPostEl ? findSharedRoot(rootPostEl) : null;
-    const allArticles = Array.from(scopeEl.querySelectorAll('[role="article"]')).filter((art) => {
+    let allArticles = Array.from(scopeEl.querySelectorAll('[role="article"]')).filter((art) => {
       if (art === rootPostEl || art === mainArt) return false;
       if (sharedRoot && (art === sharedRoot || sharedRoot.contains(art))) return false;
       if (art.closest('blockquote')) return false;
       return true;
     });
 
+    // If the opened dialog includes the post itself, do not treat it as a comment.
+    if (!rootPostEl && allArticles.length > 0) {
+      const postCandidate = allArticles.find((art) => {
+        if (isCommentLikeArticle(art, null)) return false;
+        if (/^(?:comment|reply)\b/i.test(art.getAttribute('aria-label') || '')) return false;
+        if (art.querySelector('[data-ad-comet-preview="message"], [data-ad-preview="message"]')) return true;
+        const pos = art.getAttribute('aria-posinset');
+        if (pos === '1' && Boolean(art.querySelector('[role="toolbar"]')) && art.querySelectorAll('[role="article"]').length > 0) {
+          return true;
+        }
+        return Boolean(art.querySelector('[role="toolbar"]')) && Boolean(art.querySelector('h2, h3, h4')) && !art.querySelector('[aria-label^="Comment by"], [aria-label^="Reply by"]');
+      });
+      if (postCandidate) {
+        allArticles = allArticles.filter((art) => art !== postCandidate);
+      }
+    }
+
+    // Fallback/supplement for new Facebook markup: comments labeled by aria without role="article".
+    const labeled = Array.from(
+      scopeEl.querySelectorAll('[aria-label^="Comment by"], [aria-label^="Reply by"], [aria-label^="comment by"], [aria-label^="reply by"]')
+    ).filter((el) => {
+      const raw = (el.textContent || '').trim();
+      if (!raw && !el.querySelector('img')) return false;
+      return isElementVisible(el) && getCleanVisibleText(el, { fast: true }).trim().length > 0;
+    });
+    for (const lc of labeled) {
+      if (allArticles.includes(lc)) continue;
+      const lcLabel = lc.getAttribute('aria-label') || '';
+      if (
+        allArticles.some((art) => {
+          if (art === lc) return true;
+          if (lc.contains(art)) return true;
+          // Same the aria-label duplicated on an inner wrapper of the same article.
+          if (art.contains(lc) && lcLabel && art.getAttribute('aria-label') === lcLabel) return true;
+          return false;
+        })
+      ) {
+        continue;
+      }
+      allArticles.push(lc);
+    }
+
     const nodeToData = new Map();
     const topLevelComments = [];
 
     for (const art of allArticles) {
-      const data = parseSingleCommentArticle(art);
-      if (!data.authorName && !data.text && data.mediaUrls.length === 0) continue;
-      nodeToData.set(art, data);
+      try {
+        const data = parseSingleCommentArticle(art);
+        if (!data.authorName && !data.text && data.mediaUrls.length === 0) continue;
+        nodeToData.set(art, data);
+      } catch (_) { }
     }
 
+    let lastTopLevel = null;
     for (const art of allArticles) {
       const data = nodeToData.get(art);
       if (!data) continue;
 
-      const parentArt = art.parentElement ? art.parentElement.closest('[role="article"]') : null;
-      if (parentArt && parentArt !== rootPostEl && parentArt !== mainArt && nodeToData.has(parentArt)) {
-        nodeToData.get(parentArt).replies.push(data);
+      let parentArt = null;
+      let cur = art.parentElement;
+      while (cur && cur !== scopeEl && cur !== document.body) {
+        if (nodeToData.has(cur)) {
+          parentArt = cur;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+      if (parentArt && parentArt !== rootPostEl && parentArt !== mainArt) {
+        const parentData = nodeToData.get(parentArt);
+        if (parentData) parentData.replies.push(data);
+        else topLevelComments.push(data);
+        lastTopLevel = parentData || lastTopLevel;
+      } else if (data._isReply && lastTopLevel) {
+        // Flat reply markup (reply is a sibling of its parent comment).
+        lastTopLevel.replies.push(data);
       } else {
         topLevelComments.push(data);
+        lastTopLevel = data;
       }
     }
 
+    for (const c of nodeToData.values()) {
+      if (Object.prototype.hasOwnProperty.call(c, '_isReply')) delete c._isReply;
+    }
     return topLevelComments;
   }
 
-  async function fetchPostComments(postEl, summary) {
+  async function fetchPostComments(postEl, summary, enrichedMeta, postPermalink) {
     if (!CONFIG.fetchComments) return [];
 
-    const existingComments = Array.from(postEl.querySelectorAll('[role="article"]')).filter(
-      (a) => a !== postEl && isCommentLikeArticle(a, postEl)
-    );
+    const existingCommentsCount = countCommentsInScope(postEl, postEl);
+    const explicitlyZeroComments =
+      existingCommentsCount === 0 &&
+      Boolean(summary?.commentsCountText) &&
+      /^0(?:[.,]0+)?(?:\s|$)/.test(String(summary.commentsCountText).trim());
+    if (explicitlyZeroComments) {
+      return Array.isArray(enrichedMeta?.comments) ? enrichedMeta.comments : [];
+    }
     const hasCount = Boolean(
       (summary.commentsCountText && !/^0\b/.test(summary.commentsCountText)) ||
       (typeof summary.commentCountNumeric === 'number' && summary.commentCountNumeric > 0)
     );
-    const trigger = findCommentExpansionTrigger(postEl);
+    const candidates = findCommentExpansionTriggers(postEl, summary);
 
-    if (existingComments.length === 0 && !hasCount && !trigger) {
-      return [];
+    if (existingCommentsCount === 0 && !hasCount && candidates.length === 0) {
+      return Array.isArray(enrichedMeta?.comments) ? enrichedMeta.comments : [];
     }
 
-    const dialogsBefore = getOpenDialogs();
+    state.graphqlCache.recentComments = [];
     const commentsUrlBefore = typeof location !== 'undefined' ? location.href : '';
     let openedDialog = null;
+    let usedTrigger = null;
 
-    if (trigger) {
-      await safeClick(trigger);
-      await cancellableSleep(scaledMs(CONFIG.actionDelayMs));
-      if (typeof location !== 'undefined' && location.href !== commentsUrlBefore) {
-        await restoreUrlIfChanged(commentsUrlBefore);
-      }
+    for (let idx = 0; idx < Math.min(3, candidates.length); idx++) {
+      const trigger = candidates[idx];
+      const dialogsBefore = getOpenDialogs();
+      const beforeComments = countCommentsInScope(postEl, postEl);
+      const beforeLen = (postEl.textContent || '').length;
+
+      const clicked = await safeClick(trigger, { allowActionButton: true, usePointerSequence: true });
+      if (!clicked) continue;
+      usedTrigger = trigger;
+
+      const quickWaitMs = TEST_MODE
+        ? scaledMs(CONFIG.actionDelayMs)
+        : scaledMs(Math.min(3000, CONFIG.modalWaitTimeoutMs));
+
+      await waitForCondition(
+        () =>
+          findNewlyOpenedDialog(dialogsBefore) ||
+          countCommentsInScope(postEl, postEl) > beforeComments ||
+          (postEl.textContent || '').length > beforeLen + 25 ||
+          state.graphqlCache.recentComments.length > 0 ||
+          (typeof location !== 'undefined' && location.href !== commentsUrlBefore),
+        { timeoutMs: quickWaitMs, intervalMs: 120 }
+      );
+
       openedDialog = findNewlyOpenedDialog(dialogsBefore);
-      await waitForNetworkSettled(openedDialog || postEl, scaledMs(10000));
-      if (!openedDialog) {
+
+      if (!openedDialog && (isSpinnerVisible(document.body) || state.activeGraphqlRequests > 0)) {
+        await waitForNetworkSettled(document.body, scaledMs(Math.min(7000, CONFIG.modalWaitTimeoutMs)));
         openedDialog = findNewlyOpenedDialog(dialogsBefore);
+      }
+
+      if (!openedDialog && typeof location !== 'undefined' && location.href !== commentsUrlBefore) {
+        openedDialog = await waitForCondition(() => findNewlyOpenedDialog(dialogsBefore), {
+          timeoutMs: scaledMs(800),
+          intervalMs: 100,
+        });
+        if (!openedDialog) {
+          await restoreUrlIfChanged(commentsUrlBefore);
+          usedTrigger = null;
+          continue;
+        }
+      }
+
+      if (openedDialog) {
+        await waitForNetworkSettled(openedDialog, scaledMs(12000));
+        break;
+      }
+
+      const inlineLoaded =
+        countCommentsInScope(postEl, postEl) > beforeComments ||
+        (postEl.textContent || '').length > beforeLen + 25 ||
+        state.graphqlCache.recentComments.length > 0;
+      if (inlineLoaded || idx === Math.min(3, candidates.length) - 1) {
+        break;
       }
     }
 
     const scopeEl = openedDialog || postEl;
+    const rootRef = openedDialog ? null : postEl;
+    let lateDialog = null;
 
     try {
       await switchCommentsFilterToAll(scopeEl);
-      await expandCommentsInScope(scopeEl, Boolean(openedDialog), trigger);
-      const rootRef = openedDialog ? null : postEl;
-      return extractCommentsTree(scopeEl, rootRef);
+      let harvested = await expandCommentsInScope(scopeEl, Boolean(openedDialog), usedTrigger, rootRef);
+      let finalDomTree = extractCommentsTree(scopeEl, rootRef);
+
+      // Clicking "View N comments" or the Comment action can open a modal even when
+      // the first click looked like an inline expansion. Detect and process it too.
+      if (!openedDialog) {
+        const openNow = getOpenDialogs();
+        lateDialog = openNow.find((d) => d !== scopeEl && !postEl.contains(d) && d.contains(document.activeElement || document.body)) ||
+          openNow.find((d) => d !== scopeEl && !postEl.contains(d)) || null;
+        if (!lateDialog && openNow.length > 0) {
+          lateDialog = openNow[openNow.length - 1];
+        }
+        if (lateDialog) {
+          await waitForNetworkSettled(lateDialog, scaledMs(10000));
+          await switchCommentsFilterToAll(lateDialog);
+          const lateHarvested = await expandCommentsInScope(lateDialog, true, null, null);
+          harvested = mergeCommentLists(harvested, lateHarvested);
+          finalDomTree = mergeCommentLists(finalDomTree, extractCommentsTree(lateDialog, null));
+        }
+      }
+      let merged = mergeCommentLists(harvested, finalDomTree);
+
+      if (Array.isArray(enrichedMeta?.comments) && enrichedMeta.comments.length > 0) {
+        merged = mergeCommentLists(merged, enrichedMeta.comments);
+      }
+      const permNorm = postPermalink ? normalizeFacebookUrl(postPermalink) : '';
+      const permMid = extractMediaIdFromUrl(permNorm);
+      const liveEntry =
+        findStoryCacheByUrl(permNorm) ||
+        (enrichedMeta?.postId && state.graphqlCache.byId.get(enrichedMeta.postId)) ||
+        (permMid && state.graphqlCache.byMediaId.get(permMid)) ||
+        null;
+      if (Array.isArray(liveEntry?.comments) && liveEntry.comments.length > 0) {
+        merged = mergeCommentLists(merged, liveEntry.comments);
+      }
+      if (state.graphqlCache.recentComments.length > 0) {
+        const permVariants = new Set(getFacebookUrlVariants(permNorm));
+        const matchingRecent = state.graphqlCache.recentComments.filter((rc) => {
+          if (!rc.commentUrl || !permNorm) return Boolean(openedDialog || usedTrigger);
+          const base = extractBasePostUrlFromCommentUrl(rc.commentUrl);
+          if (!base || permVariants.has(base)) return true;
+          const baseMid = extractMediaIdFromUrl(base);
+          return Boolean(permMid && baseMid && permMid === baseMid);
+        });
+        if (matchingRecent.length > 0) {
+          merged = mergeCommentLists(merged, matchingRecent);
+        }
+      }
+
+      return merged;
     } finally {
       if (openedDialog) {
         await closeDialogSafely(openedDialog);
-        await cancellableSleep(300);
+        await cancellableSleep(scaledMs(200));
+      }
+      if (lateDialog) {
+        await closeDialogSafely(lateDialog);
+        await cancellableSleep(scaledMs(150));
+      }
+      if (typeof location !== 'undefined' && location.href !== commentsUrlBefore) {
+        await restoreUrlIfChanged(commentsUrlBefore);
       }
     }
   }
@@ -3516,105 +4642,150 @@
   }
 
   function findReactorModalTriggers(postEl) {
+    if (!postEl) return [];
     const ordered = [];
     const seen = new Set();
-    function addTrigger(el) {
+
+    const pushTrigger = (el, priority) => {
       if (!el || seen.has(el)) return;
       if (isInsideNestedArticle(el, postEl)) return;
-      if (!isElementVisible(el)) return;
+      if (!el.isConnected || !isElementVisible(el)) return;
       if (!isSafeNavigationlessButton(el)) return;
       if (isNonReactionControl(el)) return;
-      const txt = getCleanVisibleText(el).trim();
-      const aria = (el.getAttribute('aria-label') || resolveAriaLabelledByText(el) || '').trim();
-      if (/^\d[\d.,KMB]*\s+(?:comments?|shares?)$/i.test(txt) && !/react/i.test(aria)) return;
+      if (el.closest('h2, h3, h4, h5, strong, [contenteditable="true"]')) return;
+      if (el.closest('[role="tablist"], [role="tab"]')) return;
+      // Never treat the post author's profile link or media links as the reaction control.
+      const anchor = el.closest('a[href]');
+      if (anchor && /profile\.php|\/people\/|\/photo|\/videos?\/|\/reel\//i.test(anchor.getAttribute('href') || '')) return;
       seen.add(el);
-      ordered.push(el);
-    }
+      ordered.push({ el, priority, order: ordered.length });
+    };
 
-    // Priority 1: Explicit clickable button/link with reaction aria-label or aria-labelledby
-    const ariaButtons = Array.from(
-      postEl.querySelectorAll(
-        '[role="button"][aria-label], [role="button"][aria-labelledby], [role="link"][aria-label], [role="link"][aria-labelledby], button[aria-label], button[aria-labelledby]'
-      )
-    );
-    for (const el of ariaButtons) {
-      const aria = (el.getAttribute('aria-label') || resolveAriaLabelledByText(el) || '').trim();
-      if (aria && CONFIG.labels.reactorTriggerAria.test(aria)) {
-        addTrigger(el);
+    const textOf = (el) => getCleanVisibleText(el, { fast: true }).trim();
+    const firstLineOf = (el) => textOf(el).split('\n')[0].trim();
+    const labelOf = (el) => (el.getAttribute('aria-label') || resolveAriaLabelledByText(el) || el.getAttribute('title') || '').trim();
+    const signalOf = (el) => `${labelOf(el)} ${(el.getAttribute('class') || '').slice(0, 200)} ${getDescendantAriaSignal(el)}`.trim();
+    const looksComment = (s) => /\b(?:comment|comments)\b/i.test(s);
+    const looksShare = (s) => /\b(?:share|shares|send|sent)\b/i.test(s);
+    const looksReaction = (s) =>
+      /\b(?:react|reaction|reactions|reacted|others?)\b/i.test(s) ||
+      /\b(?:like|love|care|support|haha|wow|sad|angry)\b/i.test(s);
+    const isReactionCountText = (txt) =>
+      /^\d[\d.,KMB]*$/.test(txt) ||
+      /\band\s+\d[\d.,KMB]*\s+others?\b/i.test(txt) ||
+      /^\d[\d.,KMB]*\s+reactions?$/i.test(txt);
+
+    try {
+      const allControls = Array.from(
+        postEl.querySelectorAll('[role="button"], [role="link"], button, span[role="button"], a[role="button"], [tabindex="0"]')
+      );
+
+      const summaryRow = findFeedbackSummaryRow(postEl, []);
+
+      // 1. Explicit reaction-labeled controls / phrase controls ("Alice and 3 others", "31 reactions").
+      for (const el of allControls) {
+        const rawHint = `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`;
+        if (!/(?:react|reaction|reacted|others|\d)/i.test(rawHint) && !el.hasAttribute('aria-labelledby')) continue;
+        const txt = firstLineOf(el);
+        const aria = labelOf(el);
+        const blob = `${txt} ${aria}`;
+        if (txt && /^\d[\d.,KMB]*\s+(?:comments?|shares?)$/i.test(txt)) continue;
+        const isPhrase = txt && (/\band\s+\d[\d.,KMB]*\s+others?\b/i.test(txt) || /^\d[\d.,KMB]*\s+reactions?$/i.test(txt));
+        const isAriaReaction =
+          aria &&
+          CONFIG.labels.reactorTriggerAria.test(aria) &&
+          !CONFIG.labels.avoidActionText.test(aria) &&
+          !looksComment(aria) &&
+          !looksShare(aria);
+        if (isPhrase || isAriaReaction) {
+          if (!looksComment(blob) && !looksShare(blob)) pushTrigger(el, 1);
+        }
       }
-    }
 
-    // Priority 2: Clickable child/sibling count pill (e.g. "1.1K", "2", "Alice and 2 others") near reaction aria containers
-    const ariaContainers = Array.from(postEl.querySelectorAll('[aria-label], [aria-labelledby]'));
-    const matchedContainers = [];
-    for (const el of ariaContainers) {
-      if (isInsideNestedArticle(el, postEl)) continue;
-      const aria = (el.getAttribute('aria-label') || resolveAriaLabelledByText(el) || '').trim();
-      if (!aria || !CONFIG.labels.reactorTriggerAria.test(aria) || isActionButtonToAvoid(el)) continue;
-      matchedContainers.push(el);
+      // 2. Summary-row metric controls. Prefer a reaction icon/aria; otherwise the
+      //    first numeric metric in the row is reactions (then comments, then shares).
+      if (summaryRow) {
+        const controlSelector = '[role="button"], [role="link"], button, span[role="button"], a[role="button"], [tabindex="0"]';
+        const rowControls = Array.from(summaryRow.querySelectorAll(controlSelector)).filter((el) => {
+          if (!el.isConnected || !isElementVisible(el)) return false;
+          if (isInsideNestedArticle(el, postEl)) return false;
+          const parentCtrl = el.parentElement && el.parentElement.closest(controlSelector);
+          if (parentCtrl && summaryRow.contains(parentCtrl) && parentCtrl !== el) return false;
+          const txt = firstLineOf(el);
+          if (!txt || !/\d/.test(txt)) return false;
+          if (/^\d[\d.,KMB]*\s+(?:comments?|shares?)$/i.test(txt)) return false;
+          return true;
+        });
 
-      const innerBtn = el.querySelector('[role="button"], [role="link"], button, span[role="button"]');
-      if (innerBtn) addTrigger(innerBtn);
+        const explicitReaction = rowControls.find((el) => {
+          const txt = firstLineOf(el);
+          const signal = signalOf(el);
+          if (looksComment(signal) || looksShare(signal)) return false;
+          return looksReaction(signal) || /^\d[\d.,KMB]*\s+reactions?$/i.test(txt) || /\band\s+\d/i.test(txt);
+        });
+        if (explicitReaction) {
+          pushTrigger(explicitReaction, 2);
+        }
 
-      if (el.parentElement) {
-        const siblingBtns = Array.from(el.parentElement.querySelectorAll('[role="button"], [role="link"], span[role="button"], button'));
-        for (const sb of siblingBtns) {
-          const txt = getCleanVisibleText(sb).trim();
-          if (isCompactCountText(txt) || Boolean(sb.querySelector('img, svg, i'))) {
-            addTrigger(sb);
+        const bareMetrics = rowControls.filter((el) => {
+          const txt = firstLineOf(el);
+          if (!/^\d[\d.,KMB]*$/.test(txt)) return false;
+          const signal = signalOf(el);
+          if (looksComment(signal) || looksShare(signal)) return false;
+          if (looksReaction(signal)) return false;
+          return true;
+        });
+        if (bareMetrics.length > 0) {
+          pushTrigger(bareMetrics[0], 3);
+        }
+
+        // Explicit reaction icons inside the summary row that may not have their own aria.
+        if (ordered.length === 0) {
+          for (const el of rowControls) {
+            const signal = signalOf(el);
+            if (!looksComment(signal) && !looksShare(signal) && looksReaction(signal)) {
+              pushTrigger(el, 4);
+              break;
+            }
           }
         }
       }
-      const parentBtn = el.closest('[role="button"], [role="link"], button');
-      if (parentBtn) addTrigger(parentBtn);
-    }
 
-    // Priority 3: Feedback summary row & toolbar count controls (even when icons are multi-div siblings)
-    const summaryRow = findFeedbackSummaryRow(postEl, matchedContainers);
-    if (summaryRow) {
-      const summaryBtns = Array.from(summaryRow.querySelectorAll('[role="button"], [role="link"], span[role="button"], button, a'));
-      for (const btn of summaryBtns) {
-        const txt = getCleanVisibleText(btn).trim();
-        const aria = (btn.getAttribute('aria-label') || resolveAriaLabelledByText(btn) || '').trim();
-        if (/^\d[\d.,KMB]*\s+(?:comments?|shares?)$/i.test(txt)) continue;
-        if (isCompactCountText(txt) || (aria && CONFIG.labels.reactorTriggerAria.test(aria))) {
-          addTrigger(btn);
-        }
+      // 3. Aria containers marked as reaction summaries (click the nearest safe clickable node).
+      const ariaContainers = Array.from(postEl.querySelectorAll('[aria-label], [aria-labelledby]'));
+      for (const el of ariaContainers) {
+        if (isInsideNestedArticle(el, postEl)) continue;
+        const aria = labelOf(el);
+        if (!aria || !CONFIG.labels.reactorTriggerAria.test(aria)) continue;
+        if (CONFIG.labels.avoidActionText.test(aria) || looksComment(aria) || looksShare(aria)) continue;
+        if (!isReactionCountText(textOf(el)) && !/\b(?:react|reaction|reactions|reacted|others?)\b/i.test(aria)) continue;
+        const clickable = el.closest('[role="button"], [role="link"], button, span[role="button"], a[role="button"]') || el;
+        pushTrigger(clickable, 5);
       }
+    } catch (_) {
+      // Never let trigger discovery abort a post.
     }
 
-    const toolbarBtns = Array.from(
-      postEl.querySelectorAll('[role="toolbar"] [role="button"], [role="button"], [role="link"], span[role="button"], button')
-    );
-    for (const btn of toolbarBtns) {
-      const txt = getCleanVisibleText(btn).trim();
-      const aria = (btn.getAttribute('aria-label') || resolveAriaLabelledByText(btn) || '').trim();
-      if (/^\d[\d.,KMB]*\s+(?:comments?|shares?)$/i.test(txt)) continue;
-      const hasReactionImg =
-        Boolean(btn.querySelector('img, svg, i')) ||
-        Boolean(btn.closest('[role="toolbar"]')) ||
-        matchedContainers.some((mc) => mc.parentElement && mc.parentElement.contains(btn)) ||
-        (summaryRow && summaryRow.contains(btn));
-      if (hasReactionImg && (isCompactCountText(txt) || CONFIG.labels.reactorTriggerAria.test(aria))) {
-        addTrigger(btn);
-      }
+    ordered.sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.order - b.order));
+    const unique = [];
+    for (const item of ordered) {
+      if (unique.some((u) => u === item.el || u.contains(item.el) || item.el.contains(u))) continue;
+      unique.push(item.el);
     }
-
-    // Priority 4: Raw aria container fallback if no sub-button existed
-    for (const mc of matchedContainers) {
-      addTrigger(mc);
-    }
-
-    return ordered;
+    return unique;
   }
 
   function findReactorModalTrigger(postEl) {
-    return findReactorModalTriggers(postEl)[0] || null;
+    try {
+      return findReactorModalTriggers(postEl)[0] || null;
+    } catch (_) {
+      return null;
+    }
   }
 
   function getReactionTabInfo(tabEl) {
     if (!tabEl) return { isAll: false, reactionType: '', countText: '' };
-    const ownTxt = getCleanVisibleText(tabEl).trim();
+    const ownTxt = getCleanVisibleText(tabEl, { fast: true }).trim();
     const ownAria = (tabEl.getAttribute('aria-label') || resolveAriaLabelledByText(tabEl) || '').trim();
     const descendantLabels = [];
     if (typeof tabEl.querySelectorAll === 'function') {
@@ -3643,7 +4814,18 @@
 
   function extractModalReactionTabBreakdown(dialogEl) {
     const breakdown = {};
-    const tabs = Array.from(dialogEl.querySelectorAll('[role="tab"]'));
+    if (!dialogEl) return breakdown;
+    const tabList = Array.from(dialogEl.querySelectorAll('[role="tab"]'));
+    const extraTabs = Array.from(
+      dialogEl.querySelectorAll('[role="tablist"] [role="link"], [role="tablist"] [role="button"], [role="tablist"] > *')
+    ).filter((el) => !el.closest('[role="tabpanel"]'));
+    const tabs = [];
+    const seen = new Set();
+    for (const t of [...tabList, ...extraTabs]) {
+      if (!t || seen.has(t) || !isElementVisible(t)) continue;
+      seen.add(t);
+      tabs.push(t);
+    }
     for (const tab of tabs) {
       const info = getReactionTabInfo(tab);
       if (info.isAll && info.countText) {
@@ -3656,10 +4838,13 @@
   }
 
   function isReactorProfileLink(href, txt) {
-    if (!href) return false;
-    if (/\/(?:reactions|help|privacy|ads|sharer)\b/i.test(href)) return false;
+    if (href) {
+      if (/\/(?:reactions|help|privacy|ads|sharer|share|photos?|videos?|reels?)\b/i.test(href)) return false;
+      if (/[?&](?:story_fbid|comment_id|reply_comment_id)=/i.test(href)) return false;
+    }
     if (txt && CONFIG.labels.avoidReactorRowText.test(txt)) return false;
     if (txt && /^\d+\s+mutual friends?$/i.test(txt)) return false;
+    if (txt && /^(?:see who reacted|people who reacted|all reactions|like|love|care|haha|wow|sad|angry|all|\d+)$/i.test(txt)) return false;
     return true;
   }
 
@@ -3668,10 +4853,12 @@
     let profileUrl = '';
     let reactionType = '';
 
-    const links = Array.from(rowEl.querySelectorAll('a[href]'));
+    const links = Array.from(rowEl.querySelectorAll('a[href], [role="link"]'));
     for (const a of links) {
-      const txt = getCleanVisibleText(a).trim();
-      const href = normalizeFacebookUrl(a.getAttribute('href') || '');
+      if (a.closest('[role="tablist"], [role="tab"]')) continue;
+      const txt = getCleanVisibleText(a, { fast: true }).trim();
+      const rawHref = a.getAttribute('href') || '';
+      const href = rawHref ? normalizeFacebookUrl(rawHref) : '';
       if (!isReactorProfileLink(href, txt)) continue;
       if (!profileUrl && href) profileUrl = href;
       if (txt && !name) {
@@ -3685,7 +4872,7 @@
       const textNodes = Array.from(rowEl.querySelectorAll('[role="link"], span[dir="auto"], div[dir="auto"], span, div'));
       for (const node of textNodes) {
         if (node.closest('[role="button"], [role="tablist"], [role="tab"]')) continue;
-        const txt = getCleanVisibleText(node).trim();
+        const txt = getCleanVisibleText(node, { fast: true }).trim();
         if (!txt || txt.length > 90) continue;
         if (CONFIG.labels.avoidReactorRowText.test(txt)) continue;
         if (/^\d+\s+mutual friends?$/i.test(txt) || /^(?:works at|lives in|followed by)/i.test(txt)) continue;
@@ -3694,10 +4881,21 @@
       }
     }
 
-    const iconCandidates = Array.from(rowEl.querySelectorAll('img[alt], svg[aria-label], [aria-label], [aria-labelledby], [title]'));
+    const iconCandidates = Array.from(
+      rowEl.querySelectorAll('img, svg, i, [role="img"], [aria-label], [aria-labelledby], [title]')
+    );
     for (const ic of iconCandidates) {
+      const tag = (ic.tagName || '').toUpperCase();
+      // Profile photos are usually wrapped in the profile anchor; their alt text is a name.
+      if (tag === 'IMG' && ic.closest('a[href]')) continue;
+      if (tag === 'IMG' && /profile|avatar|ctp=/i.test(ic.getAttribute('src') || '')) continue;
       const label = (ic.getAttribute('alt') || ic.getAttribute('aria-label') || ic.getAttribute('title') || resolveAriaLabelledByText(ic) || '').trim();
-      const rx = normalizeReactionLabel(label);
+      let rx = normalizeReactionLabel(label);
+      if (!rx) {
+        if (tag === 'IMG' || tag === 'I' || tag === 'SVG' || ic.getAttribute('role') === 'img') {
+          rx = inferReactionTypeFromElement(ic);
+        }
+      }
       if (rx) {
         reactionType = rx;
         break;
@@ -3730,10 +4928,25 @@
     return panels.length > 0 ? panels : [dialogEl];
   }
 
-  function collectReactorsFromDialog(dialogEl, reactorsMap, fallbackReactionType) {
+  function collectReactorsFromDialog(dialogEl, reactorsMap, fallbackReactionType, cache) {
     const activeTab = dialogEl.querySelector('[role="tab"][aria-selected="true"]');
     const activeTabInfo = activeTab ? getReactionTabInfo(activeTab) : { isAll: false, reactionType: '' };
     const activeTabType = fallbackReactionType || (!activeTabInfo.isAll ? activeTabInfo.reactionType : '');
+    const rowSeen = cache && cache.rows;
+    const anchorSeen = cache && cache.anchors;
+
+    const processRow = (row) => {
+      if (!row || !isElementVisible(row)) return;
+      if (rowSeen) {
+        const icon = row.querySelector('img[alt], [aria-label]');
+        const iconSig = icon ? (icon.getAttribute('alt') || icon.getAttribute('aria-label') || '') : '';
+        const sig = `${(row.textContent || '').trim().slice(0, 180)}|${iconSig}`;
+        if (rowSeen.get(row) === sig) return;
+        rowSeen.set(row, sig);
+      }
+      const parsed = parseReactorRow(row, activeTabType);
+      mergeReactorEntry(reactorsMap, parsed);
+    };
 
     const scopes = getActiveModalTabPanels(dialogEl);
     for (const scope of scopes) {
@@ -3741,34 +4954,37 @@
       const listRows = Array.from(scope.querySelectorAll('[role="listitem"], [role="row"], [data-visualcompletion="ignore-dynamic"]'));
       for (const r of listRows) {
         if (r.closest('[role="tablist"], [role="tab"]')) continue;
-        if (!isElementVisible(r)) continue;
         if (r.querySelectorAll('a[href]').length > 6) continue;
-        const parsed = parseReactorRow(r, activeTabType);
-        mergeReactorEntry(reactorsMap, parsed);
+        processRow(r);
       }
 
       // Walk up from individual profile links (up to 10 levels, never stopping on textless avatar wrappers)
-      const anchors = Array.from(scope.querySelectorAll('a[href]'));
+      const anchors = Array.from(scope.querySelectorAll('a[href], [role="link"]'));
       for (const a of anchors) {
         if (a.closest('[role="tablist"], [role="tab"]')) continue;
+        const rawHref = a.getAttribute('href') || '';
+        const anchorTxt = getCleanVisibleText(a, { fast: true }).trim();
+        if (anchorSeen) {
+          const aSig = `${rawHref}|${anchorTxt}`;
+          if (anchorSeen.get(a) === aSig) continue;
+        }
         if (!isElementVisible(a)) continue;
-        const href = normalizeFacebookUrl(a.getAttribute('href') || '');
-        const anchorTxt = getCleanVisibleText(a).trim();
+        const href = rawHref ? normalizeFacebookUrl(rawHref) : '';
         if (!isReactorProfileLink(href, anchorTxt)) continue;
+        if (anchorSeen) anchorSeen.set(a, `${rawHref}|${anchorTxt}`);
 
         let row = a.parentElement;
         for (let up = 0; up < 10 && row && row !== scope && row !== dialogEl; up++) {
-          const linkCount = row.querySelectorAll('a[href]').length;
-          const rowTxt = getCleanVisibleText(row).trim();
-          if (linkCount >= 1 && linkCount <= 4 && row.querySelector('img, svg, [aria-label], [role="button"], i') && rowTxt.length > 0) {
+          const linkCount = row.querySelectorAll('a[href], [role="link"]').length;
+          const rowTxt = getCleanVisibleText(row, { fast: true }).trim();
+          if (linkCount >= 1 && linkCount <= 6 && row.querySelector('img, svg, [aria-label], [role="button"], i') && rowTxt.length > 0) {
             break;
           }
           row = row.parentElement;
         }
         if (!row || row === dialogEl) row = a.parentElement || a;
 
-        const parsed = parseReactorRow(row, activeTabType);
-        mergeReactorEntry(reactorsMap, parsed);
+        processRow(row);
       }
     }
   }
@@ -3778,6 +4994,8 @@
     let stagnantSteps = 0;
     let networkWaitSteps = 0;
     const clickedModalButtons = new WeakSet();
+    const collectCache = { rows: new WeakMap(), anchors: new WeakMap() };
+    let cachedScroller = null;
 
     if (options.resetScroll) {
       const activeScope = getActiveModalTabPanels(dialogEl)[0] || dialogEl;
@@ -3794,7 +5012,7 @@
       await waitWhilePaused();
       if (state.stopped) break;
 
-      collectReactorsFromDialog(dialogEl, reactorsMap, fallbackReactionType);
+      collectReactorsFromDialog(dialogEl, reactorsMap, fallbackReactionType, collectCache);
 
       if (CONFIG.maxReactorsPerPost > 0 && reactorsMap.size >= CONFIG.maxReactorsPerPost) {
         break;
@@ -3805,21 +5023,25 @@
       const activeScope = getActiveModalTabPanels(dialogEl)[0] || dialogEl;
       const seeMoreBtn = Array.from(activeScope.querySelectorAll('[role="button"], button')).find((b) => {
         if (clickedModalButtons.has(b) || b.closest('[role="tablist"], [role="tab"]')) return false;
+        const raw = `${b.textContent || ''} ${b.getAttribute('aria-label') || ''}`;
+        if (!/(?:see|view|load)\s+more/i.test(raw)) return false;
         if (!isElementVisible(b) || !isSafeNavigationlessButton(b)) return false;
-        return /^(?:see more|view more|load more)$/i.test(getCleanVisibleText(b).trim());
+        return /^(?:see more|view more|load more)$/i.test(getCleanVisibleText(b, { fast: true }).trim());
       });
       if (seeMoreBtn) {
         clickedModalButtons.add(seeMoreBtn);
         await safeClick(seeMoreBtn, { allowActionButton: true, usePointerSequence: true });
         await cancellableSleep(scaledMs(Math.min(600, Math.max(40, CONFIG.actionDelayMs))));
         await waitForNetworkSettled(dialogEl, scaledMs(Math.min(6000, CONFIG.networkIdleTimeoutMs)));
-        collectReactorsFromDialog(dialogEl, reactorsMap, fallbackReactionType);
+        collectReactorsFromDialog(dialogEl, reactorsMap, fallbackReactionType, collectCache);
         prevCount = reactorsMap.size;
         stagnantSteps = 0;
         continue;
       }
 
-      const scroller = findScrollableContainer(activeScope, 5) || findScrollableContainer(dialogEl, 5);
+      const scroller = cachedScroller && cachedScroller.isConnected
+        ? cachedScroller
+        : (cachedScroller = findScrollableContainer(activeScope, 5) || findScrollableContainer(dialogEl, 5));
       if (!scroller) break;
 
       const prevScrollTop = scroller.scrollTop;
@@ -3836,13 +5058,13 @@
       if (lastRow && typeof lastRow.scrollIntoView === 'function') {
         try {
           lastRow.scrollIntoView({ behavior: 'auto', block: 'end' });
-        } catch (_) {}
+        } catch (_) { }
       }
 
       await cancellableSleep(scaledMs(Math.min(550, Math.max(40, CONFIG.actionDelayMs))));
       await waitForNetworkSettled(dialogEl, scaledMs(Math.min(6000, CONFIG.networkIdleTimeoutMs)));
 
-      collectReactorsFromDialog(dialogEl, reactorsMap, fallbackReactionType);
+      collectReactorsFromDialog(dialogEl, reactorsMap, fallbackReactionType, collectCache);
 
       const moved = Math.abs(scroller.scrollTop - prevScrollTop) > 1;
       const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8;
@@ -3866,7 +5088,7 @@
           if (lastRow && typeof lastRow.scrollIntoView === 'function') {
             try {
               lastRow.scrollIntoView({ behavior: 'auto', block: 'end' });
-            } catch (_) {}
+            } catch (_) { }
           }
         }
         if (stagnantSteps >= 4) break;
@@ -3881,6 +5103,23 @@
 
   async function fetchPostReactors(postEl, postIndexLabel, reactionsSummary, enrichedMeta) {
     if (!CONFIG.fetchReactors) return [];
+
+    // Skip opening the reactions dialog for posts that explicitly have zero reactions.
+    const summaryTotalNum = reactionsSummary ? parseCompactNumber(String(reactionsSummary.totalText || '')) : null;
+    const breakdownHasPositive =
+      reactionsSummary && reactionsSummary.breakdown
+        ? Object.values(reactionsSummary.breakdown).some((v) => {
+          const n = parseCompactNumber(String(v || ''));
+          return typeof n === 'number' && n > 0;
+        })
+        : false;
+    if (
+      summaryTotalNum === 0 &&
+      !breakdownHasPositive &&
+      (!enrichedMeta?.reactors || enrichedMeta.reactors.length === 0)
+    ) {
+      return [];
+    }
 
     const triggers = findReactorModalTriggers(postEl);
     const reactorsMap = new Map();
@@ -3926,7 +5165,7 @@
         state.diagnostics.navigationDriftsPrevented++;
         try {
           if (typeof history !== 'undefined' && typeof history.back === 'function') history.back();
-        } catch (_) {}
+        } catch (_) { }
         await cancellableSleep(scaledMs(500));
         continue;
       }
@@ -3944,49 +5183,9 @@
 
         await scrollAndCollectActiveModalTab(dialogEl, reactorsMap, postIndexLabel, '');
 
-        // Visit per-reaction tabs when All-tab missed rows, returned 0 rows, or left reactionType blank
-        const allDialogTabs = Array.from(dialogEl.querySelectorAll('[role="tab"]'));
-        const rxTabs = allDialogTabs
-          .map((t) => ({ el: t, info: getReactionTabInfo(t) }))
-          .filter((item) => !item.info.isAll && Boolean(item.info.reactionType) && isElementVisible(item.el));
-
-        const missingTypeCount = Array.from(reactorsMap.values()).filter((r) => !r.reactionType).length;
-        const breakdownSum = Object.entries(reactionsSummary?.breakdown || {})
-          .filter(([k]) => !/^all$/i.test(k))
-          .reduce((acc, [, v]) => acc + (parseCompactNumber(String(v)) || 0), 0);
-        const expectedTotal = Math.max(reactionsSummary?.reactionCountNumeric || 0, breakdownSum);
-        const hitMaxCap = CONFIG.maxReactorsPerPost > 0 && reactorsMap.size >= CONFIG.maxReactorsPerPost;
-
-        if (
-          CONFIG.visitReactionTabs &&
-          !state.stopped &&
-          rxTabs.length > 0 &&
-          (reactorsMap.size === 0 || missingTypeCount > 0 || (!hitMaxCap && expectedTotal > 0 && reactorsMap.size < expectedTotal))
-        ) {
-          const usesAriaSelected = allDialogTabs.some((t) => t.hasAttribute('aria-selected'));
-          for (const { el: tab, info } of rxTabs) {
-            if (state.stopped) break;
-            const liveMissing = Array.from(reactorsMap.values()).some((r) => !r.reactionType);
-            if (CONFIG.maxReactorsPerPost > 0 && reactorsMap.size >= CONFIG.maxReactorsPerPost && !liveMissing) break;
-
-            const rxType = info.reactionType;
-            await safeClick(tab, { allowActionButton: true, usePointerSequence: true });
-            if (usesAriaSelected && !TEST_MODE) {
-              await waitForCondition(() => tab.getAttribute('aria-selected') === 'true', {
-                timeoutMs: scaledMs(Math.min(1200, Math.max(200, CONFIG.actionDelayMs * 2))),
-                intervalMs: 80,
-              });
-              const anySelected = dialogEl.querySelector('[role="tab"][aria-selected="true"]');
-              if (anySelected && tab.getAttribute('aria-selected') !== 'true') {
-                continue;
-              }
-            }
-            await cancellableSleep(scaledMs(Math.min(600, Math.max(30, CONFIG.actionDelayMs))));
-            await waitForNetworkSettled(dialogEl, scaledMs(Math.min(6000, CONFIG.networkIdleTimeoutMs)));
-            await scrollAndCollectActiveModalTab(dialogEl, reactorsMap, postIndexLabel, rxType, { resetScroll: true });
-          }
-        }
-
+        // Per requirement: never click individual reaction-emoji tabs. The complete
+        // per-type counts come from the tab labels read above, and all reactors are
+        // collected from the default "All" tab.
         if (reactorsMap.size === 0 && state.graphqlCache.recentReactors.length > 0) {
           for (const r of state.graphqlCache.recentReactors) {
             mergeReactorEntry(reactorsMap, r);
@@ -4045,7 +5244,7 @@
     }
 
     const rawReactMeta = extractReactStoryMetadata(postEl);
-    await revealHoverLinks(postEl);
+    await revealHoverLinks(postEl, Boolean(rawReactMeta && rawReactMeta.permalink));
     await expandPostSeeMore(postEl);
 
     const author = extractPostAuthor(postEl);
@@ -4112,10 +5311,24 @@
     }
 
     setStatus(`Post #${tentativeIndex}: reading people who reacted...`);
-    const reactors = await fetchPostReactors(postEl, `#${tentativeIndex}`, reactionsSummary, enrichedMeta);
+    let reactors = [];
+    try {
+      reactors = await fetchPostReactors(postEl, `#${tentativeIndex}`, reactionsSummary, enrichedMeta);
+    } catch (err) {
+      console.warn('[FB Exporter] Reaction read failed for this post, continuing:', err);
+      reactors = Array.isArray(enrichedMeta?.reactors) ? enrichedMeta.reactors : [];
+      await closeAllOpenDialogs();
+    }
 
     setStatus(`Post #${tentativeIndex}: reading comments...`);
-    const comments = await fetchPostComments(postEl, reactionsSummary);
+    let comments = [];
+    try {
+      comments = await fetchPostComments(postEl, reactionsSummary, enrichedMeta, permalink);
+    } catch (err) {
+      console.warn('[FB Exporter] Comment read failed for this post, keeping reactions:', err);
+      comments = Array.isArray(enrichedMeta?.comments) ? enrichedMeta.comments : [];
+      await closeAllOpenDialogs();
+    }
 
     if (Math.abs(scroller.getTop() - anchorScrollY) > scroller.getViewport() * 1.5) {
       scroller.scrollTo(anchorScrollY);
@@ -4277,7 +5490,7 @@
         try {
           const u = new URL(l.url);
           if (!/facebook\.com$/i.test(u.hostname)) domains.add(u.hostname.replace(/^www\./i, ''));
-        } catch (_) {}
+        } catch (_) { }
       }
 
       if (selfClaimRe.test(text) || bylineRe.test(text)) {
@@ -4803,39 +6016,119 @@
   // ===========================================================================
   async function tryClickFeedLoadMoreButtons(mainRoot) {
     const rootNode = mainRoot || getMainRoot();
-    const btns = Array.from(rootNode.querySelectorAll('[role="button"], button'));
+    if (!rootNode) return false;
+    const btns = Array.from(rootNode.querySelectorAll('[role="button"], button, [role="link"], [tabindex="0"]'));
     for (const b of btns) {
-      if (b.closest('[role="article"], [aria-posinset]')) continue;
-      if (!isElementVisible(b)) continue;
+      if (b.closest('[role="dialog"], [role="article"], [aria-posinset]')) continue;
+      if (!b.isConnected || !isElementVisible(b)) continue;
+      if (!isSafeNavigationlessButton(b)) continue;
       const txt = getCleanVisibleText(b).trim();
-      if (CONFIG.labels.seeMorePosts.test(txt)) {
-        await safeClick(b, { allowActionButton: true });
+      const aria = (b.getAttribute('aria-label') || '').trim();
+      if (CONFIG.labels.seeMorePosts.test(txt) || CONFIG.labels.seeMorePosts.test(aria)) {
+        await safeClick(b, { allowActionButton: true, usePointerSequence: true });
         return true;
       }
     }
     return false;
   }
 
+  function dispatchFeedScrollSignals(scroller, deltaY) {
+    try {
+      if (typeof window !== 'undefined' && typeof Event === 'function') {
+        window.dispatchEvent(new Event('scroll'));
+        if (typeof WheelEvent === 'function') {
+          window.dispatchEvent(new WheelEvent('wheel', { deltaY: deltaY || 600, bubbles: true, cancelable: true }));
+        } else {
+          window.dispatchEvent(new Event('wheel'));
+        }
+      }
+      if (typeof document !== 'undefined' && typeof Event === 'function') {
+        document.dispatchEvent(new Event('scroll'));
+      }
+      const el = scroller && typeof scroller.getElement === 'function' ? scroller.getElement() : null;
+      if (el && typeof Event === 'function') {
+        try {
+          el.dispatchEvent(new Event('scroll', { bubbles: true }));
+          if (typeof WheelEvent === 'function') {
+            el.dispatchEvent(new WheelEvent('wheel', { deltaY: deltaY || 600, bubbles: true, cancelable: true }));
+          }
+        } catch (_) { }
+      }
+    } catch (_) { }
+  }
+
   function nudgeFeedSentinelIntoView(mainRoot) {
     try {
+      const visiblePosts = findVisibleFeedPosts(mainRoot);
+      const lastPost = visiblePosts[visiblePosts.length - 1];
+      if (lastPost && typeof lastPost.scrollIntoView === 'function') {
+        lastPost.scrollIntoView({ behavior: 'auto', block: 'end', inline: 'nearest' });
+      }
       const feedRoot = mainRoot && mainRoot.querySelector ? mainRoot.querySelector('[role="feed"]') : null;
       const feedSentinel = feedRoot && feedRoot.lastElementChild ? feedRoot.lastElementChild : null;
       if (feedSentinel && typeof feedSentinel.scrollIntoView === 'function') {
-        feedSentinel.scrollIntoView({ behavior: 'auto', block: 'end', inline: 'nearest' });
+        feedSentinel.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
       }
-      const visiblePosts = findVisibleFeedPosts(mainRoot);
-      const lastPost = visiblePosts[visiblePosts.length - 1];
       if (lastPost) {
         const sentinel = lastPost.nextElementSibling || (lastPost.parentElement && lastPost.parentElement.nextElementSibling);
         if (sentinel && sentinel !== feedSentinel && typeof sentinel.scrollIntoView === 'function') {
           sentinel.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
         }
       }
-      if (typeof window !== 'undefined' && typeof Event === 'function') {
-        window.dispatchEvent(new Event('scroll'));
-      }
+      dispatchFeedScrollSignals(getFeedScrollAdapter(), 600);
     } catch (_) {
       // Ignore
+    }
+  }
+
+  function getPostElementSignature(postEl) {
+    if (!postEl) return '';
+    try {
+      const perm = postEl.querySelector(
+        'a[href*="/posts/"], a[href*="story_fbid="], a[href*="permalink.php"], a[href*="/photo"], a[href*="/videos/"], a[href*="/reel/"]'
+      );
+      const href = perm ? normalizeFacebookUrl(perm.getAttribute('href') || '') : '';
+      if (href) {
+        const commentHref = /[?&](?:comment_id|reply_comment_id)=/i.test(href);
+        if (!commentHref) return `url:${href}`;
+      }
+      const heading = Array.from(postEl.querySelectorAll('h2, h3, h4, strong')).find(
+        (h) => !isInsideNestedArticle(h, postEl)
+      );
+      const author = heading ? getCleanVisibleText(heading).trim().slice(0, 80) : '';
+      const timeNode = Array.from(postEl.querySelectorAll('abbr, [aria-label], span')).find((n) => {
+        if (isInsideNestedArticle(n, postEl)) return false;
+        const t = getCleanVisibleText(n).trim();
+        return t && t.length <= 40 && TIMESTAMP_REGEX.test(t);
+      });
+      const timeTxt = timeNode ? getCleanVisibleText(timeNode).trim() : '';
+      const msg = Array.from(postEl.querySelectorAll('[data-ad-comet-preview="message"], [data-ad-preview="message"], div[dir="auto"]'))
+        .filter((n) => !isInsideNestedArticle(n, postEl))
+        .map((n) => getCleanVisibleText(n).trim())
+        .filter(Boolean)
+        .join(' ')
+        .slice(0, 140);
+      return `sig:${author}|${timeTxt}|${msg}`;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function isPostElementProcessed(postEl) {
+    if (!postEl) return true;
+    if (!state.processedElements.has(postEl)) return false;
+    const stored = postEl.dataset ? postEl.dataset.fbExporterSig || '' : '';
+    if (!stored) return true;
+    const current = getPostElementSignature(postEl);
+    return !current || current === stored;
+  }
+
+  function markPostElementProcessed(postEl) {
+    if (!postEl) return;
+    state.processedElements.add(postEl);
+    if (postEl.dataset) {
+      postEl.dataset.fbExporterDone = '1';
+      postEl.dataset.fbExporterSig = getPostElementSignature(postEl);
     }
   }
 
@@ -4845,13 +6138,24 @@
     let lastCacheSize = state.graphqlCache.byUrl.size;
     const perStepSpinnerWait = scaledMs(Math.min(3500, CONFIG.networkIdleTimeoutMs));
     const retrySpinnerWait = scaledMs(Math.min(7000, CONFIG.networkIdleTimeoutMs));
+    let pendingCacheAt = 0;
+    let pendingCacheVal = false;
+    const hasPending = () => {
+      const now = Date.now();
+      // Avoid re-scanning/validating the entire feed DOM on every poll tick.
+      if (now - pendingCacheAt < (TEST_MODE ? 0 : 80)) return pendingCacheVal;
+      pendingCacheAt = now;
+      pendingCacheVal = findVisibleFeedPosts(mainRoot).some((el) => !isPostElementProcessed(el));
+      return pendingCacheVal;
+    };
 
     nudgeFeedSentinelIntoView(mainRoot);
 
-    for (let step = 0; step < 300 && !state.stopped; step++) {
+    for (let step = 0; step < 400 && !state.stopped; step++) {
       await waitWhilePaused();
       if (state.stopped) return false;
 
+      if (hasPending()) return true;
       const curHeight = scroller.getHeight();
       const curTop = scroller.getTop();
       const viewport = scroller.getViewport();
@@ -4860,66 +6164,99 @@
 
       const stepTarget = Math.min(curHeight, curTop + Math.max(500, Math.round(viewport * 0.85)));
       scroller.scrollTo(stepTarget);
+      dispatchFeedScrollSignals(scroller, 600);
       await cancellableSleep(scaledMs(CONFIG.scrollStepDelayMs));
       await waitForNetworkSettled(mainRoot, perStepSpinnerWait);
 
-      if (findVisibleFeedPosts(mainRoot).some((el) => !state.processedElements.has(el))) {
-        return true;
-      }
+      if (hasPending()) return true;
     }
 
-    const maxEndRetries = CONFIG.fastMode ? Math.min(CONFIG.maxEndOfFeedRetries, 3) : CONFIG.maxEndOfFeedRetries;
+    const maxEndRetries = Math.max(1, CONFIG.maxEndOfFeedRetries);
+    let growthExtensions = 0;
+    let noGrowthStreak = 0;
+
     for (let attempt = 0; attempt < maxEndRetries && !state.stopped; attempt++) {
       await waitWhilePaused();
       if (state.stopped) return false;
+      if (hasPending()) return true;
 
-      await waitForNetworkSettled(mainRoot, retrySpinnerWait);
+      setStatus(`Waiting for older posts (attempt ${attempt + 1}/${maxEndRetries})...`);
 
-      if (findVisibleFeedPosts(mainRoot).some((el) => !state.processedElements.has(el))) {
-        return true;
-      }
-
-      if (scroller.getHeight() > lastKnownHeight + 40 || state.graphqlCache.byUrl.size > lastCacheSize) {
-        lastKnownHeight = scroller.getHeight();
-        lastCacheSize = state.graphqlCache.byUrl.size;
-        scroller.scrollTo(lastKnownHeight);
+      const bottom = Math.max(scroller.getHeight(), scroller.getTop());
+      if (attempt % 2 === 0) {
+        // Scroll up, then force down + sentinel to wake lazy loaders that require movement.
+        scroller.scrollTo(Math.max(0, scroller.getTop() - 900));
+        dispatchFeedScrollSignals(scroller, -600);
+        await cancellableSleep(scaledMs(350));
+        scroller.scrollTo(Math.max(0, bottom - 700));
         nudgeFeedSentinelIntoView(mainRoot);
-        await cancellableSleep(scaledMs(CONFIG.scrollStepDelayMs));
-        await waitForNetworkSettled(mainRoot, retrySpinnerWait);
-        if (findVisibleFeedPosts(mainRoot).some((el) => !state.processedElements.has(el))) {
-          return true;
-        }
+        scroller.scrollTo(bottom);
+        await cancellableSleep(scaledMs(250));
+      } else {
+        nudgeFeedSentinelIntoView(mainRoot);
+        await cancellableSleep(scaledMs(250));
+        scroller.scrollTo(0);
+        dispatchFeedScrollSignals(scroller, -600);
+        await cancellableSleep(scaledMs(150));
+        scroller.scrollTo(scroller.getHeight());
+        scroller.scrollTo(Math.max(0, scroller.getHeight() - 50));
+        await cancellableSleep(scaledMs(150));
+        scroller.scrollTo(scroller.getHeight());
       }
+      dispatchFeedScrollSignals(scroller, 600);
 
       const clickedLoadMore = await tryClickFeedLoadMoreButtons(mainRoot);
       if (clickedLoadMore) {
-        await cancellableSleep(scaledMs(1500));
+        await cancellableSleep(scaledMs(900));
         await waitForNetworkSettled(mainRoot, retrySpinnerWait);
-        if (findVisibleFeedPosts(mainRoot).some((el) => !state.processedElements.has(el))) {
-          return true;
+        if (hasPending()) return true;
+      }
+
+      const grew = await waitForCondition(
+        () => {
+          if (hasPending()) return 'posts';
+          if (scroller.getHeight() > lastKnownHeight + 40) return 'height';
+          if (state.graphqlCache.byUrl.size > lastCacheSize) return 'cache';
+          return null;
+        },
+        {
+          timeoutMs: TEST_MODE ? scaledMs(400) : CONFIG.fastMode ? 3200 + attempt * 900 : 4500 + attempt * 1000,
+          intervalMs: 150,
         }
+      );
+
+      if (grew) {
+        lastKnownHeight = scroller.getHeight();
+        lastCacheSize = state.graphqlCache.byUrl.size;
+        noGrowthStreak = 0;
+        await waitForNetworkSettled(mainRoot, retrySpinnerWait);
+        if (hasPending()) return true;
+        nudgeFeedSentinelIntoView(mainRoot);
+        if (growthExtensions < 40) {
+          growthExtensions++;
+          attempt = Math.max(-1, attempt - 1);
+        }
+        continue;
       }
 
-      setStatus(`Waiting for older posts / slow network (attempt ${attempt + 1}/${maxEndRetries})...`);
-      const bottom = scroller.getHeight();
-      scroller.scrollTo(Math.max(0, bottom - 850));
-      await cancellableSleep(scaledMs(800));
-      nudgeFeedSentinelIntoView(mainRoot);
-      scroller.scrollTo(scroller.getHeight());
-      await cancellableSleep(scaledMs(1400 + attempt * 400));
-
-      if (findVisibleFeedPosts(mainRoot).some((el) => !state.processedElements.has(el))) {
-        return true;
+      noGrowthStreak++;
+      // Stop after several clean no-growth attempts (we already tried scroll
+      // nudges and "See more posts" clicks). Avoid burning the full 10-retry
+      // budget with long waits when the page is genuinely finished.
+      if (noGrowthStreak >= 4 && !isSpinnerVisible(mainRoot) && state.activeGraphqlRequests === 0) {
+        break;
       }
+
+      await closeAllOpenDialogs();
     }
 
-    return findVisibleFeedPosts(mainRoot).some((el) => !state.processedElements.has(el));
+    pendingCacheAt = 0;
+    return hasPending();
   }
 
   function recordExtractedPost(postData, postEl) {
     if (postEl) {
-      state.processedElements.add(postEl);
-      if (postEl.dataset) postEl.dataset.fbExporterDone = '1';
+      markPostElementProcessed(postEl);
     }
 
     const key = postData.postId;
@@ -4929,7 +6266,7 @@
       const pMid = extractMediaIdFromUrl(postData.permalink);
       const pTxtKey = normalizeStoryTextKey(postData.text || postData.allDisplayedText);
       const gEntry =
-        (postData.permalink && state.graphqlCache.byUrl.get(postData.permalink)) ||
+        (postData.permalink && findStoryCacheByUrl(postData.permalink)) ||
         (pMid && state.graphqlCache.byMediaId.get(pMid)) ||
         (pTxtKey.length >= 15 && state.graphqlCache.byTextSnippet.get(pTxtKey)) ||
         null;
@@ -5145,6 +6482,42 @@
     }) || null;
   }
 
+  function getYearOptionCandidates(rootScope) {
+    const root = rootScope || document;
+    const results = [];
+    const seen = new Set();
+    const add = (el, priority) => {
+      if (!el || seen.has(el)) return;
+      if (!isElementVisible(el)) return;
+      const year = getCleanVisibleText(el).trim();
+      if (!/^(?:19|20)\d{2}$/.test(year)) return;
+      seen.add(el);
+      results.push({ el, year, priority });
+    };
+    const selectors = [
+      ['[role="listbox"] [role="option"]', 1],
+      ['[role="option"]', 1],
+      ['select option', 1],
+      ['[role="menu"] [role="menuitem"]', 2],
+      ['[role="menu"] [role="menuitemradio"]', 2],
+      ['[role="menuitemradio"]', 2],
+      ['[role="menuitem"]', 2],
+    ];
+    for (const [sel, prio] of selectors) {
+      for (const el of root.querySelectorAll(sel)) add(el, prio);
+    }
+    for (const container of root.querySelectorAll('[role="listbox"], [role="menu"], [role="dialog"]')) {
+      for (const el of container.querySelectorAll('div, span, li, [role="button"], [role="link"]')) {
+        if (el.children && el.children.length > 1) continue;
+        const raw = (el.textContent || '').trim();
+        if (!/^(?:19|20)\d{2}$/.test(raw)) continue;
+        add(el, 3);
+      }
+    }
+    results.sort((a, b) => a.priority - b.priority);
+    return results;
+  }
+
   async function discoverYearsInFiltersDialog(dialog) {
     const yearEl = findYearSelectorInDialog(dialog);
     if (!yearEl) return [];
@@ -5156,26 +6529,20 @@
       return Array.from(new Set(years)).sort((a, b) => Number(b) - Number(a));
     }
 
-    await safeClick(yearEl, { allowActionButton: true });
+    await safeClick(yearEl, { allowActionButton: true, usePointerSequence: true });
     await cancellableSleep(scaledMs(450));
 
     const optionTexts = await waitForCondition(
       () => {
-        const opts = Array.from(
-          document.querySelectorAll('[role="listbox"] [role="option"], [role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="option"]')
-        );
-        const yrs = opts
-          .filter(isElementVisible)
-          .map((o) => getCleanVisibleText(o).trim())
-          .filter((t) => /^(?:19|20)\d{2}$/.test(t));
+        const yrs = getYearOptionCandidates(document).map((o) => o.year);
         return yrs.length > 0 ? yrs : null;
       },
-      { timeoutMs: scaledMs(3000), intervalMs: 150 }
+      { timeoutMs: scaledMs(3500), intervalMs: 120 }
     );
 
     try {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-    } catch (_) {}
+    } catch (_) { }
     await cancellableSleep(150);
 
     return Array.from(new Set(optionTexts || [])).sort((a, b) => Number(b) - Number(a));
@@ -5191,30 +6558,28 @@
       );
       if (!opt) return false;
       yearEl.value = opt.value;
-      try { yearEl.dispatchEvent(new Event('change', { bubbles: true })); } catch (_) {}
+      try { yearEl.dispatchEvent(new Event('change', { bubbles: true })); } catch (_) { }
     } else {
-      await safeClick(yearEl, { allowActionButton: true });
+      await safeClick(yearEl, { allowActionButton: true, usePointerSequence: true });
       await cancellableSleep(scaledMs(400));
 
       const targetOpt = await waitForCondition(
         () => {
-          const opts = Array.from(
-            document.querySelectorAll('[role="listbox"] [role="option"], [role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="option"]')
-          );
-          return opts.find((o) => isElementVisible(o) && getCleanVisibleText(o).trim() === String(targetYear));
+          const found = getYearOptionCandidates(document).find((o) => o.year === String(targetYear));
+          return found ? found.el : null;
         },
-        { timeoutMs: scaledMs(3000), intervalMs: 150 }
+        { timeoutMs: scaledMs(3500), intervalMs: 120 }
       );
       if (!targetOpt) return false;
-      await safeClick(targetOpt, { allowActionButton: true });
+      await safeClick(targetOpt, { allowActionButton: true, usePointerSequence: true });
       await cancellableSleep(scaledMs(400));
     }
 
     const doneBtn = Array.from(dialog.querySelectorAll('[role="button"], button')).find((b) =>
-      isElementVisible(b) && /^(?:done|apply|show results|save)$/i.test(getCleanVisibleText(b).trim())
+      isElementVisible(b) && /^(?:done|apply|show results|save|ok)$/i.test(getCleanVisibleText(b).trim())
     );
     if (doneBtn) {
-      await safeClick(doneBtn, { allowActionButton: true });
+      await safeClick(doneBtn, { allowActionButton: true, usePointerSequence: true });
       await waitForCondition(() => !dialog.isConnected || !isElementVisible(dialog), {
         timeoutMs: scaledMs(4000),
         intervalMs: 150,
@@ -5228,6 +6593,7 @@
     while (!state.stopped) {
       await waitWhilePaused();
       if (state.stopped) break;
+      await dismissProfileHoverCards();
 
       if (CONFIG.maxPosts > 0 && state.postsOrder.length >= CONFIG.maxPosts) {
         state.diagnostics.stopReason = `maxPosts (${CONFIG.maxPosts})`;
@@ -5237,14 +6603,15 @@
 
       const mainRoot = getMainRoot();
       const visiblePosts = findVisibleFeedPosts(mainRoot);
-      const nextPostEl = visiblePosts.find((el) => !state.processedElements.has(el));
+      const nextPostEl = visiblePosts.find((el) => !isPostElementProcessed(el));
 
       if (nextPostEl) {
         const tentativeIndex = state.postsOrder.length + 1;
+        const urlBeforePost = typeof location !== 'undefined' ? location.href : '';
         try {
           const postData = await extractSinglePost(nextPostEl, tentativeIndex);
           if (postData._alreadyCaptured) {
-            state.processedElements.add(nextPostEl);
+            markPostElementProcessed(nextPostEl);
             continue;
           }
           recordExtractedPost(postData, nextPostEl);
@@ -5255,21 +6622,15 @@
             await saveBackupSnapshot(buildExportObject(pageInfo));
           }
         } catch (err) {
-          console.error('[FB Exporter] Error processing post, skipping cleanly:', err);
-          state.processedElements.add(nextPostEl);
+          console.warn('[FB Exporter] Error processing post, keeping other posts:', err);
+          markPostElementProcessed(nextPostEl);
         }
 
-        await cancellableSleep(scaledMs(250));
-        if (
-          !state.diagnostics.startedOnSinglePost &&
-          typeof location !== 'undefined' &&
-          isOffFeedUrl(location.href)
-        ) {
-          state.diagnostics.navigationDriftsPrevented++;
-          try {
-            if (typeof history !== 'undefined' && typeof history.back === 'function') history.back();
-          } catch (_) {}
-          await cancellableSleep(scaledMs(700));
+        await closeAllOpenDialogs();
+        await dismissProfileHoverCards();
+        await cancellableSleep(scaledMs(200));
+        if (typeof location !== 'undefined' && urlBeforePost && location.href !== urlBeforePost) {
+          await restoreUrlIfChanged(urlBeforePost);
         }
         continue;
       }
@@ -5295,55 +6656,58 @@
     if (!filtersBtn) return;
 
     let years = [];
-    const dialogsBefore = getOpenDialogs();
-    await safeClick(filtersBtn, { allowActionButton: true });
-    const initDialog = await waitForCondition(() => findNewlyOpenedDialog(dialogsBefore), {
-      timeoutMs: scaledMs(5000),
-      intervalMs: 150,
-    });
-    if (!initDialog) return;
-
     try {
-      years = await discoverYearsInFiltersDialog(initDialog);
-    } finally {
-      if (initDialog.isConnected && isElementVisible(initDialog)) {
-        await closeDialogSafely(initDialog);
-      }
-    }
-
-    if (years.length === 0) return;
-    pageInfo.activeYears = years;
-    state.diagnostics.activeYears = years;
-
-    for (const yr of years) {
-      if (state.stopped) break;
-      if (CONFIG.maxPosts > 0 && state.postsOrder.length >= CONFIG.maxPosts) break;
-
-      scroller.scrollTo(0);
-      await cancellableSleep(scaledMs(400));
-
-      const btn = findPostFiltersButton(getMainRoot());
-      if (!btn) break;
-
-      const dBefore = getOpenDialogs();
-      await safeClick(btn, { allowActionButton: true });
-      const dlg = await waitForCondition(() => findNewlyOpenedDialog(dBefore), {
+      const dialogsBefore = getOpenDialogs();
+      await safeClick(filtersBtn, { allowActionButton: true, usePointerSequence: true });
+      const initDialog = await waitForCondition(() => findNewlyOpenedDialog(dialogsBefore), {
         timeoutMs: scaledMs(5000),
         intervalMs: 150,
       });
-      if (!dlg) continue;
+      if (!initDialog) return;
 
-      setStatus(`Filtering posts for year ${yr} (${years[years.length - 1]}–${years[0]})...`);
-      const applied = await applyYearInFiltersDialog(dlg, yr);
-      if (!applied) {
-        await closeDialogSafely(dlg);
-        continue;
+      try {
+        years = await discoverYearsInFiltersDialog(initDialog);
+      } finally {
+        await closeDialogSafely(initDialog);
+        await closeAllOpenDialogs();
       }
 
-      state.diagnostics.yearsSwept.push(yr);
-      await cancellableSleep(scaledMs(1400));
-      await waitForNetworkSettled(getMainRoot(), scaledMs(12000));
-      await consumeVisibleFeedPostsAndScroll(pageInfo, `[Year ${yr}] `);
+      if (years.length === 0) return;
+      pageInfo.activeYears = years;
+      state.diagnostics.activeYears = years;
+
+      for (const yr of years) {
+        if (state.stopped) break;
+        if (CONFIG.maxPosts > 0 && state.postsOrder.length >= CONFIG.maxPosts) break;
+
+        scroller.scrollTo(0);
+        await cancellableSleep(scaledMs(400));
+
+        const btn = findPostFiltersButton(getMainRoot());
+        if (!btn) break;
+
+        const dBefore = getOpenDialogs();
+        await safeClick(btn, { allowActionButton: true, usePointerSequence: true });
+        const dlg = await waitForCondition(() => findNewlyOpenedDialog(dBefore), {
+          timeoutMs: scaledMs(5000),
+          intervalMs: 150,
+        });
+        if (!dlg) continue;
+
+        setStatus(`Filtering posts for year ${yr} (${years[years.length - 1]}–${years[0]})...`);
+        const applied = await applyYearInFiltersDialog(dlg, yr);
+        await closeDialogSafely(dlg);
+        await closeAllOpenDialogs();
+        if (!applied) continue;
+
+        state.diagnostics.yearsSwept.push(yr);
+        await cancellableSleep(scaledMs(1400));
+        await waitForNetworkSettled(getMainRoot(), scaledMs(12000));
+        await consumeVisibleFeedPostsAndScroll(pageInfo, `[Year ${yr}] `);
+        await closeAllOpenDialogs();
+      }
+    } finally {
+      await closeAllOpenDialogs();
     }
   }
 
@@ -5412,6 +6776,7 @@
         state.diagnostics.stopReason = 'stopped-by-user';
       }
     } finally {
+      await closeAllOpenDialogs();
       state.running = false;
       if (state.timerInterval) {
         clearInterval(state.timerInterval);
@@ -5537,6 +6902,9 @@
       extractReactionsSummary,
       parseCompactNumber,
       findCommentExpansionTrigger,
+      findCommentExpansionTriggers,
+      findFeedbackSummaryRow,
+      fetchPostComments,
       parseSingleCommentArticle,
       extractCommentsTree,
       parseReactorRow,

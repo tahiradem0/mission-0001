@@ -1109,6 +1109,7 @@ async function runTests() {
         api.config.fetchReactors = false;
         api.config.fetchPageTransparency = false;
         api.config.fetchMediaTabs = false;
+        api.config.sweepByYearFilters = true;
         api.config.autoDownloadOnFinish = false;
         api.config.saveBackupToIndexedDB = false;
         api.config.scrollStepDelayMs = 15;
